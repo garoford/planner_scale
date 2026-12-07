@@ -13,10 +13,20 @@ curl -fsSL https://raw.githubusercontent.com/garoford/planner_scale/main/install
 ```
 
 Crea `plan/` y añade una línea al `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` del proyecto para que el agente lea
-`plan/AGENTS.md` (si no hay ninguno, crea `AGENTS.md` y `CLAUDE.md`). Volver a ejecutarlo actualiza el planner y
-conserva tu `plan/data/plan.json` (si es de una versión anterior, se pone al día solo).
+`plan/AGENTS.md` (si no hay ninguno, crea `AGENTS.md` y `CLAUDE.md`). Además hace un barrido bruto único de los
+CLIs de agentes y modelos instalados en tu máquina (`plan/data/runners.json`, ignorado por git) para no perder
+tiempo escaneando en cada orquestación. Volver a ejecutarlo actualiza el planner y conserva tu `plan.json`,
+`runners.json` y `board.jsonl`.
 
 Abrir: `node plan/server.js` → http://localhost:5171
+
+## Ejecución en colmena (multi-agente)
+- Clasifica tus modelos detectados una sola vez en `alto`, `medio` y `bajo` (lo hace tu agente orquestador en su
+  primera ejecución o tú desde la vista **Colmena** / `node plan/cli.js tier <nivel> <cli:modelo>…`).
+- Asigna `--tier`, `--deps` y `--scope` (rutas exclusivas por tarjeta) y lanza `node plan/cli.js swarm` (o desde
+  la pestaña **Colmena** en la web).
+- Cada tarjeta corre en su propio `git worktree` aislado, comparte contratos y `HOLD`s en `plan/data/board.jsonl`,
+  salta automáticamente a otro CLI si uno agota cuota y se integra a la rama principal con un integrador único.
 
 ## Este repo
 - `plan/`: el producto. Es lo único que se instala.

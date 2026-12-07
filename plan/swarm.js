@@ -1,0 +1,619 @@
+#!/usr/bin/env node
+// Motor de colmena para planner_scale: ejecuta tarjetas en paralelo en git worktrees aislados,
+// respeta dependencias, single-owner por scope, holds, circuit breaker de cuotas y merge single-writer.
+// Sin dependencias externas: solo Node estándar + git.
+const fs = require("fs");
+const path = require("path");
+const { execFile, spawn } = require("child_process");
+const {
+  LOGS_DIR, WORKTREES_DIR, TIERS,
+  readPlan, updatePlan,
+  appendBoard, readBoard, activeHolds,
+  writeSwarmState, scopesOverlap,
+} = require("./store");
+const runners = require("./runners");
+
+const PRIO_RANK = { alta: 0, media: 1, baja: 2 };
+
+function execGit(args, cwd) {
+  return new Promise((resolve) => {
+    execFile("git", args, { cwd, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+      resolve({
+        ok: !err,
+        code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
+        stdout: String(stdout || "").trim(),
+        stderr: String(stderr || "").trim(),
+        out: (String(stdout || "") + "\n" + String(stderr || "")).trim(),
+      });
+    });
+  });
+}
+
+function execShell(cmd, cwd, timeoutMs = 180_000) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    const keep = (d) => { out = (out + String(d)).slice(-16384); };
+    child.stdout.on("data", keep);
+    child.stderr.on("data", keep);
+    let timedOut = false;
+    const t = setTimeout(() => { timedOut = true; try { child.kill("SIGTERM"); } catch {} }, timeoutMs);
+    child.on("close", (code) => {
+      clearTimeout(t);
+      resolve({ ok: !timedOut && code === 0, code: code ?? 1, timedOut, out });
+    });
+    child.on("error", (err) => {
+      clearTimeout(t);
+      resolve({ ok: false, code: 1, timedOut: false, out: out + "\n" + err.message });
+    });
+  });
+}
+
+function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd }) {
+  const cliPath = path.join(repoRoot, "plan", "cli.js");
+  const lines = [
+    `Ejecuta la tarjeta #${card.id}: ${card.title}`,
+    `Nivel: ${card.tier || "medio"} · Prioridad: ${card.priority || "media"}`,
+    card.scope?.length ? `Scope exclusivo (Single Owner, no modifiques archivos fuera de estas rutas): ${card.scope.join(", ")}` : "Scope: exclusivo (sin solape paralelo).",
+  ];
+  if (card.notes) lines.push(`\n## Notas de la tarjeta\n${card.notes}`);
+  if (card.checklist?.length) {
+    lines.push("\n## Checklist");
+    card.checklist.forEach((s, i) => lines.push(`${i + 1}. [${s.done ? "x" : " "}] ${s.t}`));
+  }
+  if (plan.decisions?.length) {
+    lines.push("\n## Decisiones vigentes (respétalas, no las contradigas)");
+    plan.decisions.forEach((d) => lines.push(`- [${d.id}] ${d.text}${d.why ? " — " + d.why.split("\n")[0] : ""}`));
+  }
+  const relevant = boardEntries.filter((e) => ["contract", "discovery", "merge"].includes(e.kind)).slice(-15);
+  if (relevant.length) {
+    lines.push("\n## Tablero compartido (hallazgos y contratos recientes de otros agentes)");
+    relevant.forEach((e) => lines.push(`- [${e.kind}${e.card ? " " + e.card : ""}] ${e.msg}`));
+  }
+  lines.push(
+    "\n## Reglas del trabajador (colmena)",
+    `- Trabajas en un git worktree aislado en la rama plan/${card.id}. NO hagas git merge ni cambies de rama.`,
+    `- Para marcar pasos o publicar contratos/hallazgos usa: node "${cliPath}" check ${card.id} <n> · node "${cliPath}" post contract "…" --tarjeta ${card.id}`,
+    `- Si algo bloquea la tarea o falta una decisión del usuario, NO improvises: ejecuta node "${cliPath}" hold ${card.id} "motivo" y detente.`,
+    testCmd ? `- Antes de terminar, verifica tu trabajo ejecutando: ${testCmd}` : "- Verifica tu cambio antes de terminar.",
+    "- NO modifiques ni hagas commit de plan/data/plan.json a mano (usa la CLI de arriba).",
+  );
+  return lines.join("\n");
+}
+
+function phaseRankMap(plan) {
+  const map = new Map();
+  (plan.phases || []).forEach((p, i) => map.set(p.id, i));
+  return map;
+}
+
+function findReadyCards(plan, { planFilter, cardFilter, inFlightCards, holds, allowUnscoped, failedCards = new Set() }) {
+  const doneCol = (plan.columns[plan.columns.length - 1] || {}).id || "hecho";
+  const doneIds = new Set(plan.cards.filter((c) => c.col === doneCol).map((c) => c.id));
+  const globalHold = holds.some((h) => !h.card);
+  if (globalHold) return [];
+  const heldCards = new Set(holds.filter((h) => h.card).map((h) => h.card));
+  const pRank = phaseRankMap(plan);
+
+  const candidates = plan.cards
+    .filter((c) => {
+      if (failedCards.has(c.id)) return false;
+      if (cardFilter && c.id !== cardFilter) return false;
+      if (planFilter && c.plan !== planFilter) return false;
+      if (c.col !== "listo") return false;
+      if (inFlightCards.some((x) => x.id === c.id)) return false;
+      if (heldCards.has(c.id)) return false;
+      const deps = Array.isArray(c.depends) ? c.depends : [];
+      if (deps.some((d) => !doneIds.has(d))) return false;
+      if (deps.some((d) => heldCards.has(d))) return false;
+      return true;
+    })
+    .sort((a, b) => {
+      const pa = a.phase && pRank.has(a.phase) ? pRank.get(a.phase) : 9999;
+      const pb = b.phase && pRank.has(b.phase) ? pRank.get(b.phase) : 9999;
+      if (pa !== pb) return pa - pb;
+      const ra = PRIO_RANK[a.priority] ?? 1, rb = PRIO_RANK[b.priority] ?? 1;
+      if (ra !== rb) return ra - rb;
+      return 0;
+    });
+
+  // Selección sin solape de scope (Single Owner) frente a tarjetas en curso y entre candidatas
+  const selected = [];
+  const activeScopes = inFlightCards.map((c) => c.scope || []);
+  for (const c of candidates) {
+    const sc = c.scope || [];
+    if (activeScopes.some((other) => scopesOverlap(sc, other, { allowUnscoped }))) continue;
+    selected.push(c);
+    activeScopes.push(sc);
+  }
+  return selected;
+}
+
+function releaseExpiredLeases(ttlMs) {
+  updatePlan((S) => {
+    const now = Date.now();
+    for (const c of S.cards) {
+      if (!c.lease || !c.lease.startedAt) continue;
+      const exp = Date.parse(c.lease.startedAt) + (c.lease.ttlMs || ttlMs);
+      if (exp <= now && c.col === "curso") {
+        delete c.lease;
+        c.col = "listo";
+        appendBoard({ kind: "info", card: c.id, msg: "Lease expirado; tarjeta devuelta a Listo" });
+      }
+    }
+  });
+}
+
+async function cleanupWorktree(repoRoot, wtPath, branch, deleteBranch) {
+  await execGit(["worktree", "remove", "--force", wtPath], repoRoot);
+  try { fs.rmSync(wtPath, { recursive: true, force: true }); } catch {}
+  if (deleteBranch) await execGit(["branch", "-D", branch], repoRoot);
+}
+
+async function prepareWorktree(repoRoot, cardId) {
+  fs.mkdirSync(WORKTREES_DIR, { recursive: true });
+  const wtPath = path.join(WORKTREES_DIR, cardId);
+  const branch = `plan/${cardId}`;
+  await cleanupWorktree(repoRoot, wtPath, branch, true);
+  const res = await execGit(["worktree", "add", "-b", branch, wtPath, "HEAD"], repoRoot);
+  if (!res.ok) throw new Error(`No se pudo crear worktree ${branch}: ${res.out}`);
+  return { wtPath, branch };
+}
+
+function spawnRunnerProcess({ cliObj, model, prompt, cwd, logFile, timeoutMs, activeChildren }) {
+  return new Promise((resolve) => {
+    fs.mkdirSync(path.dirname(logFile), { recursive: true });
+    const { bin, args } = runners.buildCommand(cliObj, model, prompt);
+    const logStream = fs.createWriteStream(logFile, { flags: "a" });
+    logStream.write(`\n=== ${new Date().toISOString()} · ${cliObj.id}:${model} ===\n$ ${bin} ${args.map((a) => (a.length > 80 ? a.slice(0, 77) + "..." : a)).join(" ")}\n\n`);
+    const started = Date.now();
+    const child = spawn(bin, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: process.env });
+    activeChildren.add(child);
+    let tail = "";
+    const onData = (chunk) => {
+      const s = String(chunk);
+      logStream.write(s);
+      tail = (tail + s).slice(-12000);
+    };
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { child.kill("SIGTERM"); } catch {}
+      setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 4000);
+    }, timeoutMs);
+
+    const finish = (code, errMsg = "") => {
+      clearTimeout(timer);
+      activeChildren.delete(child);
+      if (errMsg) { tail += "\n" + errMsg; logStream.write("\n[error] " + errMsg + "\n"); }
+      logStream.end();
+      resolve({ ok: !timedOut && code === 0, code: code ?? 1, timedOut, durationMs: Date.now() - started, tail });
+    };
+    child.on("close", (code) => finish(code));
+    child.on("error", (err) => finish(1, err.message));
+  });
+}
+
+async function runSwarm(opts = {}) {
+  const maxParallel = Math.max(1, Math.min(12, Number(opts.maxParallel) || 3));
+  const timeoutMs = Math.max(1, Number(opts.timeoutMin) || 15) * 60 * 1000;
+  const planFilter = opts.plan || "";
+  const cardFilter = opts.card || "";
+  const testCmd = opts.testCmd || "";
+  const allowUnscoped = Boolean(opts.allowUnscoped);
+  const dryRun = Boolean(opts.dryRun);
+  const log = opts.log || ((m) => console.log(m));
+
+  // 1. Verificar repositorio Git
+  const top = await execGit(["rev-parse", "--show-toplevel"], process.cwd());
+  if (!top.ok) throw new Error("La colmena requiere un repositorio Git (no se encontró .git).");
+  const repoRoot = top.stdout;
+  const br = await execGit(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot);
+  const baseBranch = br.ok ? br.stdout : "main";
+
+  // 2. Verificar runners (si no hay scan previo, corre scan bruto una vez)
+  let rData = runners.readRunners();
+  if (!rData.scannedAt) {
+    log("No hay inventario de CLIs todavía; ejecutando escaneo bruto…");
+    rData = await runners.scan();
+  }
+  if (!rData.classified) {
+    log("Los modelos detectados aún no están clasificados en alto / medio / bajo.");
+    log(runners.formatSummary(rData, { raw: true }));
+    log("\nClasifica al menos un nivel con: node plan/cli.js tier alto <cli:modelo> …");
+    return { ok: false, reason: "unclassified" };
+  }
+
+  // 3. Dry-run: muestra qué ola arrancaría ahora sin tocar nada
+  if (dryRun) {
+    const { plan } = readPlan();
+    const holds = activeHolds();
+    const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards: [], holds, allowUnscoped });
+    log(`# Dry-run colmena · rama base: ${baseBranch} · paralelo máx: ${maxParallel}`);
+    if (holds.length) log(`Holds activos: ${holds.map((h) => `[${h.card || "GLOBAL"}] ${h.msg}`).join(" · ")}`);
+    if (!ready.length) {
+      log("Ninguna tarjeta lista y desbloqueada para lanzar ahora.");
+      return { ok: true, ready: [] };
+    }
+    log(`Tarjetas lanzables en esta ola (${Math.min(ready.length, maxParallel)}/${ready.length}):`);
+    const inFlight = {};
+    for (const c of ready.slice(0, maxParallel)) {
+      const tier = c.tier || "medio";
+      const pick = runners.pickRunner(tier, { allowFallbackTier: true, inFlight });
+      if (pick) inFlight[pick.spec] = (inFlight[pick.spec] || 0) + 1;
+      log(`  - [${c.id}] ${c.title} · tier ${tier} → ${pick ? pick.spec : "SIN RUNNER READY"} · scope: ${(c.scope || []).join(", ") || "exclusivo"}`);
+    }
+    return { ok: true, ready };
+  }
+
+  // 4. Estado en vivo y manejo de señales
+  const startedAt = new Date().toISOString();
+  const workers = new Map(); // cardId -> info
+  const activeChildren = new Set();
+  const triedByCard = new Map(); // cardId -> Set(spec)
+  const failedCards = new Set();
+  const stats = { completed: 0, failed: 0, retried: 0, merges: 0 };
+  let stopping = false;
+  let mergeChain = Promise.resolve();
+
+  const syncState = (running = true) => {
+    const obj = {};
+    for (const [k, v] of workers.entries()) obj[k] = v;
+    writeSwarmState({ running, pid: running ? process.pid : null, startedAt, baseBranch, plan: planFilter, maxParallel, workers: obj, stats });
+  };
+
+  const onStop = () => {
+    if (stopping) return;
+    stopping = true;
+    log("Deteniendo colmena…");
+    for (const ch of activeChildren) { try { ch.kill("SIGTERM"); } catch {} }
+    updatePlan((S) => {
+      for (const cid of workers.keys()) {
+        const c = S.cards.find((x) => x.id === cid);
+        if (c && c.col === "curso") { delete c.lease; c.col = "listo"; }
+      }
+    });
+    syncState(false);
+  };
+  process.on("SIGINT", onStop);
+  process.on("SIGTERM", onStop);
+
+  appendBoard({ kind: "info", agent: "swarm", msg: `Colmena iniciada (máx ${maxParallel} en paralelo, rama ${baseBranch}${planFilter ? ", plan " + planFilter : ""})` });
+  syncState(true);
+
+  // Cola Single-Writer para integrar ramas a la rama base una por una
+  function enqueueMerge(job) {
+    mergeChain = mergeChain.then(() => integrateWorktree(job)).catch((err) => {
+      appendBoard({ kind: "error", card: job.card.id, runner: job.runner.spec, msg: `Error en integrador: ${err.message}` });
+    });
+    return mergeChain;
+  }
+
+  async function integrateWorktree({ card, runner, wtPath, branch }) {
+    const w = workers.get(card.id);
+    if (w) { w.stage = "integrando"; syncState(true); }
+
+    // Nunca incluir plan/data en el commit de la rama del trabajador
+    await execGit(["add", "-A", "--", ".", ":!plan/data"], wtPath);
+    const diff = await execGit(["diff", "--cached", "--quiet"], wtPath);
+    if (!diff.ok) {
+      const cm = await execGit(["commit", "-m", `plan(${card.id}): ${card.title}`], wtPath);
+      if (!cm.ok) throw new Error(`commit falló: ${cm.out}`);
+    }
+
+    // Verificación opcional antes de rebase
+    if (testCmd) {
+      const t1 = await execShell(testCmd, wtPath);
+      if (!t1.ok) {
+        appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: `Falló verificación (${testCmd}); rama ${branch} conservada` });
+        updatePlan((S) => {
+          const c = S.cards.find((x) => x.id === card.id);
+          if (c) {
+            delete c.lease; c.col = "listo";
+            c.notes = (c.notes ? c.notes + "\n" : "") + `Error en verificación (${runner.spec}): ${t1.out.slice(-400)}`;
+          }
+        });
+        failedCards.add(card.id);
+        stats.failed++;
+        await cleanupWorktree(repoRoot, wtPath, branch, false);
+        return;
+      }
+    }
+
+    // Rebase sobre la rama base actual
+    let rb = await execGit(["rebase", baseBranch], wtPath);
+    if (!rb.ok) {
+      await execGit(["rebase", "--abort"], wtPath);
+      // Intento único con un runner de tier alto para resolver el conflicto semántico
+      const resolver = runners.pickRunner("alto");
+      let resolved = false;
+      if (resolver && !stopping) {
+        appendBoard({ kind: "info", card: card.id, runner: resolver.spec, msg: `Conflicto al integrar ${branch}; invocando ${resolver.spec} para resolver` });
+        const mg = await execGit(["merge", "--no-commit", "--no-ff", baseBranch], wtPath);
+        if (!mg.ok) {
+          const logFile = path.join(LOGS_DIR, `${card.id}-conflict.log`);
+          const res = await spawnRunnerProcess({
+            cliObj: resolver.cliObj,
+            model: resolver.model,
+            prompt: `Resuelve los conflictos de git en este worktree para la tarjeta #${card.id} (${card.title}) preservando ambos cambios. Luego deja los archivos limpios sin marcadores de conflicto. No hagas push ni cambies de rama.`,
+            cwd: wtPath,
+            logFile,
+            timeoutMs: Math.min(timeoutMs, 10 * 60 * 1000),
+            activeChildren,
+          });
+          if (res.ok) {
+            await execGit(["add", "-A", "--", ".", ":!plan/data"], wtPath);
+            const cm = await execGit(["commit", "--no-edit"], wtPath);
+            if (cm.ok) {
+              rb = await execGit(["rebase", baseBranch], wtPath);
+              resolved = rb.ok;
+              if (!resolved) await execGit(["rebase", "--abort"], wtPath);
+            }
+          }
+        }
+      }
+      if (!resolved) {
+        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, msg: `Conflicto de git al integrar ${branch}. Rama conservada para revisión.` });
+        updatePlan((S) => {
+          const c = S.cards.find((x) => x.id === card.id);
+          if (c) { delete c.lease; c.col = "listo"; }
+        });
+        failedCards.add(card.id);
+        stats.failed++;
+        await cleanupWorktree(repoRoot, wtPath, branch, false);
+        return;
+      }
+    }
+
+    // Re-test tras rebase si aplica
+    if (testCmd) {
+      const t2 = await execShell(testCmd, wtPath);
+      if (!t2.ok) {
+        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, msg: `Tests fallaron tras rebase en ${branch}. Rama conservada.` });
+        updatePlan((S) => {
+          const c = S.cards.find((x) => x.id === card.id);
+          if (c) { delete c.lease; c.col = "listo"; }
+        });
+        failedCards.add(card.id);
+        stats.failed++;
+        await cleanupWorktree(repoRoot, wtPath, branch, false);
+        return;
+      }
+    }
+
+    // Fast-forward en la rama base (Single Writer!)
+    const ahead = await execGit(["rev-list", "--count", `${baseBranch}..${branch}`], repoRoot);
+    if (+ahead.stdout > 0) {
+      const mg = await execGit(["merge", "--ff-only", branch], repoRoot);
+      if (!mg.ok) {
+        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, msg: `No se pudo integrar ${branch} en ${baseBranch}: ${mg.out}` });
+        updatePlan((S) => {
+          const c = S.cards.find((x) => x.id === card.id);
+          if (c) { delete c.lease; c.col = "listo"; }
+        });
+        failedCards.add(card.id);
+        stats.failed++;
+        await cleanupWorktree(repoRoot, wtPath, branch, false);
+        return;
+      }
+      stats.merges++;
+    }
+
+    await cleanupWorktree(repoRoot, wtPath, branch, true);
+    updatePlan((S) => {
+      const c = S.cards.find((x) => x.id === card.id);
+      const doneCol = (S.columns[S.columns.length - 1] || {}).id || "hecho";
+      if (c) {
+        delete c.lease;
+        if (c.col !== "definir") c.col = doneCol;
+        const tag = `Integrado por ${runner.spec} (${branch})`;
+        if (!(c.notes || "").includes(tag)) c.notes = (c.notes ? c.notes + "\n" : "") + tag;
+      }
+    });
+    stats.completed++;
+    appendBoard({ kind: "merge", card: card.id, runner: runner.spec, msg: `Integrada en ${baseBranch} (${card.title})` });
+    log(`✓ [${card.id}] integrada por ${runner.spec}`);
+  }
+
+  async function runCardWorker(card, runner) {
+    const tried = triedByCard.get(card.id) || new Set();
+    tried.add(runner.spec);
+    triedByCard.set(card.id, tried);
+
+    workers.set(card.id, {
+      cardId: card.id,
+      title: card.title,
+      tier: card.tier || "medio",
+      runner: runner.spec,
+      branch: `plan/${card.id}`,
+      startedAt: new Date().toISOString(),
+      stage: "ejecutando",
+      scope: card.scope || [],
+    });
+    syncState(true);
+
+    let wtPath = "", branch = `plan/${card.id}`;
+    try {
+      updatePlan((S) => {
+        const c = S.cards.find((x) => x.id === card.id);
+        if (c) {
+          c.col = "curso";
+          c.lease = { runner: runner.spec, startedAt: new Date().toISOString(), ttlMs: timeoutMs };
+        }
+      });
+
+      const wt = await prepareWorktree(repoRoot, card.id);
+      wtPath = wt.wtPath; branch = wt.branch;
+
+      const { plan } = readPlan();
+      const prompt = buildWorkerPrompt({
+        card,
+        plan,
+        repoRoot,
+        boardEntries: readBoard({ limit: 40 }),
+        testCmd,
+      });
+      const logFile = path.join(LOGS_DIR, `${card.id}.log`);
+      log(`→ [${card.id}] lanzada en ${runner.spec} (worktree ${branch})`);
+      const res = await spawnRunnerProcess({
+        cliObj: runner.cliObj,
+        model: runner.model,
+        prompt,
+        cwd: wtPath,
+        logFile,
+        timeoutMs,
+        activeChildren,
+      });
+
+      runners.markRunResult(runner.spec, { ok: res.ok, durationMs: res.durationMs });
+
+      if (stopping) {
+        await cleanupWorktree(repoRoot, wtPath, branch, true);
+        return;
+      }
+
+      // ¿El trabajador levantó un HOLD o movió la tarjeta a Por definir?
+      const holdsNow = activeHolds();
+      const latestCard = readPlan().plan.cards.find((x) => x.id === card.id);
+      if (holdsNow.some((h) => h.card === card.id) || latestCard?.col === "definir") {
+        updatePlan((S) => {
+          const c = S.cards.find((x) => x.id === card.id);
+          if (c) { delete c.lease; if (c.col === "curso") c.col = "listo"; }
+        });
+        await cleanupWorktree(repoRoot, wtPath, branch, true);
+        log(`⏸ [${card.id}] pausada por HOLD/Por definir`);
+        return;
+      }
+
+      // ¿Error de cuota / rate limit? -> Circuit breaker + reintento inmediato en otro CLI
+      if (!res.ok && runners.isQuotaError(res.tail, res.code)) {
+        const cd = runners.markCooldown(runner.spec, { output: res.tail, reason: "quota" });
+        appendBoard({ kind: "quota", card: card.id, runner: runner.spec, msg: `Sin cuota; cooldown ${cd.minutes} min. Reencolando tarjeta.` });
+        updatePlan((S) => {
+          const c = S.cards.find((x) => x.id === card.id);
+          if (c) { delete c.lease; c.col = "listo"; }
+        });
+        await cleanupWorktree(repoRoot, wtPath, branch, true);
+        stats.retried++;
+        log(`↻ [${card.id}] ${runner.spec} sin cuota (cooldown ${cd.minutes}m); reencolando en otro CLI`);
+        return;
+      }
+
+      // Otro fallo / timeout
+      if (!res.ok) {
+        const why = res.timedOut ? `timeout (${Math.round(timeoutMs / 60000)}m)` : `exit ${res.code}`;
+        appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: `Falló (${why}). Log: plan/data/logs/${card.id}.log` });
+        updatePlan((S) => {
+          const c = S.cards.find((x) => x.id === card.id);
+          if (c) { delete c.lease; c.col = "listo"; }
+        });
+        await cleanupWorktree(repoRoot, wtPath, branch, true);
+        // Si hay otro runner distinto del mismo tier, permite 1 reintento automático
+        const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried] });
+        if (alt && tried.size < 2) {
+          stats.retried++;
+          log(`↻ [${card.id}] falló en ${runner.spec} (${why}); reintentando con ${alt.spec}`);
+        } else {
+          failedCards.add(card.id);
+          stats.failed++;
+          log(`✗ [${card.id}] falló en ${runner.spec} (${why})`);
+        }
+        return;
+      }
+
+      // Éxito: pasa a la cola Single-Writer de integración
+      await enqueueMerge({ card, runner, wtPath, branch });
+    } catch (err) {
+      appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: err.message });
+      updatePlan((S) => {
+        const c = S.cards.find((x) => x.id === card.id);
+        if (c && c.col === "curso") { delete c.lease; c.col = "listo"; }
+      });
+      if (wtPath) await cleanupWorktree(repoRoot, wtPath, branch, false);
+      failedCards.add(card.id);
+      stats.failed++;
+    } finally {
+      workers.delete(card.id);
+      syncState(!stopping);
+    }
+  }
+
+  // 5. Bucle principal de olas
+  const runningPromises = new Set();
+  try {
+    while (!stopping) {
+      releaseExpiredLeases(timeoutMs);
+      const { plan } = readPlan();
+      const holds = activeHolds();
+      const inFlightCards = [...workers.keys()].map((id) => plan.cards.find((c) => c.id === id)).filter(Boolean);
+      const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards, holds, allowUnscoped, failedCards });
+
+      let launched = 0;
+      const inFlight = {};
+      for (const w of workers.values()) inFlight[w.runner] = (inFlight[w.runner] || 0) + 1;
+      for (const c of ready) {
+        if (workers.size >= maxParallel) break;
+        const tier = c.tier || "medio";
+        const exclude = [...(triedByCard.get(c.id) || [])];
+        const pick = runners.pickRunner(tier, { exclude, inFlight });
+        if (!pick) {
+          appendBoard({ kind: "quota", card: c.id, msg: `Sin runners disponibles para tier "${tier}" (en cooldown o vacío)` });
+          continue;
+        }
+        inFlight[pick.spec] = (inFlight[pick.spec] || 0) + 1;
+        launched++;
+        const p = runCardWorker(c, pick).finally(() => runningPromises.delete(p));
+        runningPromises.add(p);
+      }
+
+      if (runningPromises.size === 0) {
+        if (launched === 0) break;
+      } else {
+        await Promise.race([...runningPromises]);
+      }
+    }
+    await Promise.allSettled([...runningPromises]);
+    await mergeChain;
+  } finally {
+    process.removeListener("SIGINT", onStop);
+    process.removeListener("SIGTERM", onStop);
+    syncState(false);
+    appendBoard({ kind: "info", agent: "swarm", msg: `Colmena finalizada (${stats.completed} completadas, ${stats.merges} integradas, ${stats.failed} fallidas, ${stats.retried} reintentos)` });
+  }
+
+  log(`\nColmena terminada · ${stats.completed} completadas · ${stats.merges} integradas · ${stats.failed} fallidas · ${stats.retried} reintentos`);
+  return { ok: stats.failed === 0, stats };
+}
+
+async function runCli(argv = process.argv.slice(2)) {
+  const args = [...argv];
+  const flag = (name) => { const i = args.indexOf("--" + name); return i < 0 ? undefined : args.splice(i, 2)[1]; };
+  const has = (name) => { const i = args.indexOf("--" + name); if (i < 0) return false; args.splice(i, 1); return true; };
+
+  if (has("help") || has("h")) {
+    console.log(
+      "Uso: node plan/swarm.js [--plan <id>] [--max <n>] [--timeout <min>] [--test \"<cmd>\"] [--card <cN>] [--allow-unscoped] [--dry-run]"
+    );
+    return;
+  }
+
+  const res = await runSwarm({
+    plan: flag("plan") || "",
+    maxParallel: +(flag("max") || 3),
+    timeoutMin: +(flag("timeout") || 15),
+    testCmd: flag("test") || "",
+    card: flag("card") || "",
+    allowUnscoped: has("allow-unscoped"),
+    dryRun: has("dry-run"),
+  });
+  if (!res.ok) process.exit(1);
+}
+
+if (require.main === module) {
+  runCli().catch((e) => { console.error("✗ " + e.message); process.exit(1); });
+}
+
+module.exports = { runSwarm, runCli, findReadyCards, buildWorkerPrompt };

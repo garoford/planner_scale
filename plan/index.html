@@ -29,6 +29,9 @@
   --danger: oklch(0.55 0.2 25);
   --ok: oklch(0.55 0.13 155);
   --warn: oklch(0.70 0.15 65);
+  --ok-ink: #146c43;
+  --warn-ink: #8a4f00;
+  --danger-ink: #b42318;
   --ok-soft: oklch(0.94 0.04 155);
   --shadow-1: 0 1px 2px oklch(0.2 0.02 255 / 0.08);
   --shadow: 0 1px 2px oklch(0.2 0.02 255 / 0.06);
@@ -54,6 +57,9 @@
     --danger: oklch(0.70 0.17 25);
     --ok: oklch(0.72 0.13 155);
     --warn: oklch(0.78 0.14 70);
+    --ok-ink: #58d69a;
+    --warn-ink: #f0b84b;
+    --danger-ink: #f98072;
     --ok-soft: oklch(0.31 0.05 155);
     --shadow-1: 0 1px 2px oklch(0 0 0 / 0.35);
     --shadow: 0 1px 2px oklch(0 0 0 / 0.3);
@@ -78,6 +84,9 @@
   --danger: oklch(0.70 0.17 25);
   --ok: oklch(0.72 0.13 155);
   --warn: oklch(0.78 0.14 70);
+  --ok-ink: #58d69a;
+  --warn-ink: #f0b84b;
+  --danger-ink: #f98072;
   --ok-soft: oklch(0.31 0.05 155);
   --shadow-1: 0 1px 2px oklch(0 0 0 / 0.35);
   --shadow: 0 1px 2px oklch(0 0 0 / 0.3);
@@ -344,7 +353,96 @@ input.lane-name:focus { background: var(--surface); box-shadow: 0 0 0 2px var(--
 .card-meta span { display: inline-flex; align-items: center; gap: 4px; }
 .card-meta svg.i { width: 13px; height: 13px; }
 .card-meta .full { color: var(--ok); }
+.card-meta .tier-tag { font-weight: 600; color: var(--ink-2); }
+.card-meta .tier-tag[data-t="alto"] { color: var(--accent); }
+.card-meta .lease-tag { color: var(--warn-ink); font-weight: 600; }
 .drop-mark { height: 3px; border-radius: 2px; background: var(--accent); margin: -1px 2px; flex: none; }
+
+/* Colmena: runners, ejecución en paralelo y tablero compartido */
+.swarm { display: grid; gap: 16px; max-width: 1240px; align-content: start; }
+.swarm-bar {
+  display: flex; flex-wrap: wrap; align-items: flex-end; gap: 10px 12px;
+  padding: 12px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+}
+.swarm-bar .field { min-width: 0; gap: 4px; }
+.swarm-bar .field.grow { flex: 1 1 200px; }
+.swarm-bar select, .swarm-bar .inp { height: 34px; padding: 0 10px; font-size: 13.5px; }
+.swarm-bar select { padding-right: 28px; }
+.swarm-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; align-items: center; }
+.swarm-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr); gap: 16px; align-items: start; }
+.swarm-col { display: grid; gap: 16px; min-width: 0; }
+.swarm-sec {
+  background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
+  padding: 14px 16px; display: grid; gap: 12px; min-width: 0;
+}
+.swarm-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.swarm-head h2 { margin: 0; font-size: 14.5px; font-weight: 650; letter-spacing: -0.01em; }
+.swarm-sub { font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.swarm-empty { font-size: 13px; color: var(--ink-2); padding: 6px 0; line-height: 1.45; }
+.swarm-notice {
+  padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); color: var(--ink);
+  font-size: 13px; line-height: 1.45; display: grid; gap: 4px;
+}
+.swarm-notice strong { font-size: 13px; font-weight: 650; }
+.hold-list { display: grid; gap: 8px; }
+.hold-item {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+  padding: 9px 11px; border-radius: 8px; border: 1px solid var(--danger); background: var(--bg); font-size: 13px;
+}
+.hold-item strong { color: var(--danger-ink); font-weight: 650; }
+.hold-item .msg { flex: 1; min-width: 160px; overflow-wrap: anywhere; }
+.tier-group { display: grid; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); }
+.tier-group:first-of-type { padding-top: 0; border-top: 0; }
+.tier-lbl { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 650; color: var(--ink-2); }
+.runner-list { display: grid; gap: 6px; }
+.runner-row {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 7px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); font-size: 13px;
+}
+.runner-spec { font: 12.5px/1.3 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
+.runner-st { font-size: 12px; color: var(--ink-2); margin-left: auto; font-variant-numeric: tabular-nums; }
+.runner-st.is-ok { color: var(--ok-ink); font-weight: 550; }
+.runner-st.is-cd { color: var(--danger-ink); font-weight: 550; }
+.runner-row .btn.sm, .hold-item .btn.sm { height: 28px; padding: 0 9px; font-size: 12.5px; }
+.cli-raw { border-top: 1px solid var(--line); padding-top: 10px; }
+.cli-raw summary { cursor: pointer; font-size: 13px; font-weight: 600; color: var(--ink-2); list-style: none; display: flex; align-items: center; gap: 6px; }
+.cli-raw summary::-webkit-details-marker { display: none; }
+.cli-raw summary:hover { color: var(--ink); }
+.cli-block { margin-top: 10px; display: grid; gap: 10px; }
+.cli-card { padding: 9px 10px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line); display: grid; gap: 8px; }
+.cli-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 13px; }
+.cli-models { display: grid; gap: 6px; max-height: 220px; overflow-y: auto; padding-right: 2px; }
+.model-row { display: flex; align-items: center; gap: 8px; justify-content: space-between; font-size: 12.5px; }
+.model-row select { width: 112px; height: 28px; font-size: 12.5px; padding: 0 24px 0 8px; }
+.worker-list { display: grid; gap: 8px; }
+.worker-row {
+  display: grid; gap: 4px; padding: 9px 11px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line);
+}
+.worker-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13.5px; font-weight: 550; }
+.worker-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.board-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.board-form select { width: 120px; height: 34px; font-size: 13px; }
+.board-form .inp { flex: 1 1 180px; height: 34px; font-size: 13px; }
+.board-feed { display: grid; gap: 6px; max-height: 460px; overflow-y: auto; overscroll-behavior: contain; }
+.b-entry {
+  display: grid; grid-template-columns: auto auto 1fr; gap: 4px 8px; align-items: baseline;
+  padding: 7px 9px; border-radius: 7px; background: var(--bg); font-size: 12.5px; line-height: 1.4;
+}
+.b-ts { color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.b-kind { font-weight: 600; color: var(--ink-2); white-space: nowrap; }
+.b-kind[data-k="merge"] { color: var(--ok-ink); }
+.b-kind[data-k="hold"], .b-kind[data-k="error"], .b-kind[data-k="quota"] { color: var(--danger-ink); }
+.b-kind[data-k="contract"] { color: var(--accent); }
+.b-msg { color: var(--ink); overflow-wrap: anywhere; min-width: 0; }
+.b-who { color: var(--ink-3); font-size: 12px; margin-left: 4px; }
+@media (max-width: 900px) { .swarm-grid { grid-template-columns: 1fr; } }
+@media (max-width: 640px) {
+  .swarm { padding: 0 12px 24px; }
+  .swarm-actions { margin-left: 0; width: 100%; }
+  .swarm-actions .btn { min-height: 44px; flex: 1 1 auto; justify-content: center; }
+  .b-entry { grid-template-columns: auto 1fr; }
+  .b-msg { grid-column: 1 / -1; }
+}
 
 .add {
   margin-top: 8px; display: flex; align-items: center; gap: 6px; width: 100%; height: 34px; padding: 0 8px;
@@ -663,8 +761,9 @@ dialog.viewer::backdrop { background: oklch(0.12 0.01 270 / 0.88); }
     <input class="brand" id="project" value="" placeholder="Nombre del proyecto" aria-label="Nombre del proyecto" autocomplete="off" spellcheck="false">
   </div>
   <nav class="side-nav tabs" aria-label="Vistas">
-    <button class="tab" data-view="roadmap" title="Roadmap (2)"><svg class="i" viewBox="0 0 24 24"><path d="M5 21V4m0 0h11l-2 4 2 4H5"/></svg><span>Roadmap</span></button>
-    <button class="tab" data-view="flujos" title="Flujos (3)"><svg class="i" viewBox="0 0 24 24"><rect x="3" y="4" width="7" height="5" rx="1.5"/><rect x="14" y="15" width="7" height="5" rx="1.5"/><path d="M6.5 9v3.5a2 2 0 0 0 2 2h5.5"/></svg><span>Flujos</span><span class="n" id="flow-n"></span></button>
+    <button class="tab" data-view="roadmap" title="Roadmap (2)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4m0 0h11l-2 4 2 4H5"/></svg><span>Roadmap</span></button>
+    <button class="tab" data-view="flujos" title="Flujos (3)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="5" rx="1.5"/><rect x="14" y="15" width="7" height="5" rx="1.5"/><path d="M6.5 9v3.5a2 2 0 0 0 2 2h5.5"/></svg><span>Flujos</span><span class="n" id="flow-n"></span></button>
+    <button class="tab" data-view="colmena" title="Colmena (4)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5v4.5m0 0-4.5 4m4.5-4 4.5 4"/></svg><span>Colmena</span><span class="n" id="swarm-n"></span></button>
   </nav>
   <div class="side-sec">
     <div class="side-head"><span id="plans-lbl">Planes</span>
@@ -710,7 +809,7 @@ dialog.viewer::backdrop { background: oklch(0.12 0.01 270 / 0.88); }
 <div class="guide-pop" id="guide-pop" role="dialog" aria-label="Ayuda">
   <h3>Atajos</h3>
   <dl class="keys">
-    <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd></dt><dd>Plan abierto, Roadmap, Flujos</dd>
+    <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>Plan abierto, Roadmap, Flujos, Colmena</dd>
     <dt><kbd>N</kbd></dt><dd>Nueva tarjeta (o flujo)</dd>
     <dt><kbd>/</kbd></dt><dd>Buscar</dd>
     <dt><kbd>Shift</kbd> <kbd>F10</kbd></dt><dd>Menú de acciones (o clic derecho)</dd>
@@ -742,6 +841,16 @@ dialog.viewer::backdrop { background: oklch(0.12 0.01 270 / 0.88); }
       <div class="field"><label for="p-prio">Prioridad</label>
         <select id="p-prio"><option value="alta">Alta</option><option value="media">Media</option><option value="baja">Baja</option></select>
       </div>
+      <div class="field"><label for="p-tier">Nivel de modelo</label>
+        <select id="p-tier"><option value="">Sin asignar</option><option value="alto">Alto</option><option value="medio">Medio</option><option value="bajo">Bajo</option></select>
+      </div>
+      <div class="field"><label for="p-deps">Depende de</label>
+        <input class="inp" id="p-deps" placeholder="Ej.: c1, c2…" autocomplete="off" spellcheck="false">
+      </div>
+    </div>
+    <div class="field">
+      <label for="p-scope">Archivos exclusivos (scope)</label>
+      <input class="inp" id="p-scope" placeholder="Ej.: src/auth/**, tests/auth/**…" autocomplete="off" spellcheck="false">
     </div>
     <div class="decide-box" id="p-decide" hidden>
       <p id="p-decide-q"></p>
@@ -829,10 +938,13 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const uid = () => Math.random().toString(36).slice(2, 9);
 const today = () => new Date().toISOString().slice(0, 10);
 const LS = "planner";
-const VIEWS = ["board", "roadmap", "flujos"];
+const VIEWS = ["board", "roadmap", "flujos", "colmena"];
+const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
+const fmtTime = (iso) => { try { return TIME_FMT.format(new Date(iso)); } catch { return ""; } };
 
 let fsel = null, editing = false;
-let S = null, view = "board", sel = null, dsel = null, filter = new Set(), query = "", dragId = null, composing = null;
+let S = null, SW = null, swLoading = false, swError = "", swScanning = false, swPlan = "", swMax = 3, swTest = "", swAllowUnscoped = false;
+let view = "board", sel = null, dsel = null, filter = new Set(), query = "", dragId = null, composing = null;
 
 /* ---------- Persistencia ---------- */
 let saveT = null, etag = null, inflight = false, dirty = false;
@@ -878,6 +990,27 @@ function listen() {
   if (!window.EventSource || location.search.includes("nosse")) return;
   const es = new EventSource("/api/events");
   es.onmessage = (e) => { if (e.data && e.data !== etag && !inflight && !dirty) refresh(true); };
+  es.addEventListener("swarm", () => loadSwarm(false));
+}
+async function loadSwarm(showLoading = true) {
+  if (showLoading) { swLoading = true; swError = ""; if (view === "colmena") render(); }
+  try {
+    const r = await fetch("/api/swarm", { cache: "no-store" });
+    if (!r.ok) throw new Error("El servidor no devolvió el estado de la colmena.");
+    SW = await r.json();
+    swError = "";
+  } catch (e) {
+    swError = e.message || "Sin conexión con el servidor local.";
+  }
+  swLoading = false;
+  updateSwarmBadge();
+  if (view === "colmena") render();
+}
+function updateSwarmBadge() {
+  const el = $("#swarm-n"); if (!el) return;
+  const n = SW?.state?.running ? Object.keys(SW.state.workers || {}).length : 0;
+  const h = (SW?.holds || []).length;
+  el.textContent = n ? String(n) : h ? "!" : "";
 }
 /* Regla: «Por definir» solo con «Falta decidir: …»; al salir de ahí se quita esa línea */
 const askFalta = () => ask({
@@ -926,7 +1059,11 @@ function normalize(d) {
   if (!d.plans.length) d.plans.push({ id: "plan-1", name: "Plan 1" });
   d.cards.forEach((c) => { if (!d.plans.some((p) => p.id === c.plan)) c.plan = d.plans[0].id; });
   d.flows.forEach((f) => { f.cards ||= []; });
-  d.cards.forEach((c) => { c.phase ??= ""; c.checklist ||= []; c.notes ??= ""; c.files ||= []; });
+  d.cards.forEach((c) => {
+    c.phase ??= ""; c.checklist ||= []; c.notes ??= ""; c.files ||= [];
+    if (c.depends && !Array.isArray(c.depends)) c.depends = [];
+    if (c.scope && !Array.isArray(c.scope)) c.scope = [];
+  });
   return d;
 }
 async function load() {
@@ -1147,6 +1284,9 @@ function cardHTML(c) {
     <div class="card-meta">
       ${showPlan ? `<span class="plan-tag" title="Plan">${I.layers}${esc(plan(c.plan).name)}</span>` : ""}
       ${where}
+      ${c.tier ? `<span class="tier-tag" data-t="${esc(c.tier)}" title="Nivel de modelo">${c.tier === "alto" ? "Alto" : c.tier === "medio" ? "Medio" : "Bajo"}</span>` : ""}
+      ${(c.depends || []).length ? `<span title="Depende de ${esc(c.depends.join(", "))}">Dep. ${esc(c.depends.join(","))}</span>` : ""}
+      ${c.lease?.runner ? `<span class="lease-tag" title="Ejecutando en ${esc(c.lease.runner)}">${esc(c.lease.runner)}</span>` : ""}
       ${n ? `<span class="${done === n ? "full" : ""}">${I.check}${done}/${n}</span>` : ""}
       ${moreNotes ? `<span title="Tiene notas" aria-label="Tiene notas">${I.notes}</span>` : ""}
       ${c.files.length ? `<span title="Adjuntos">${I.clip}${c.files.length}</span>` : ""}
@@ -1216,12 +1356,14 @@ function render() {
   document.querySelectorAll(".tab").forEach((t) => (t.dataset.view === view ? t.setAttribute("aria-current", "page") : t.removeAttribute("aria-current")));
   // Título: en el tablero, el nombre del plan; Roadmap y Flujos son de todo el proyecto
   renderPlans();
-  $("#page-title").textContent = view === "board" ? plan(curPlan()).name : { roadmap: "Roadmap", flujos: "Flujos" }[view];
+  $("#page-title").textContent = view === "board" ? plan(curPlan()).name : { roadmap: "Roadmap", flujos: "Flujos", colmena: "Colmena" }[view];
   $("#flow-n").textContent = S.flows.length || "";
+  updateSwarmBadge();
   const m = $("#main");
   m.classList.toggle("full", view === "flujos");
   document.body.dataset.view = view; document.body.classList.toggle("flow-full", view === "flujos" && flowFull);
   if (view === "flujos") { m.innerHTML = flowsHTML(); m.querySelectorAll(".flow-desc").forEach(fit); drawFlow(); return; }
+  if (view === "colmena") { m.innerHTML = swarmHTML(); return; }
   const scroll = [...m.querySelectorAll(".cards")].map((el) => el.scrollTop), mainScroll = m.scrollTop;
   {
     const lanes = view === "board" ? S.columns : [{ id: "", name: "Sin fase" }, ...S.phases];
@@ -1237,6 +1379,7 @@ function setView(v) {
   view = v; composing = null; closePanel(true);
   try { localStorage.setItem(LS + "-view", v); } catch {}
   history.replaceState(null, "", "#" + v);
+  if (v === "colmena" && !SW && !swLoading) loadSwarm(true);
   render();
 }
 
@@ -1260,6 +1403,9 @@ function openCard(id) {
   $("#p-col").innerHTML = opts(S.columns); $("#p-area").innerHTML = opts(S.areas, "Sin área"); $("#p-phase").innerHTML = opts(S.phases, "Sin fase");
   $("#p-title").value = c.title; $("#p-col").value = c.col; $("#p-area").value = c.area || ""; $("#p-phase").value = c.phase || "";
   $("#p-prio").value = c.priority; $("#p-notes").value = c.notes;
+  $("#p-tier").value = c.tier || "";
+  $("#p-deps").value = (c.depends || []).join(", ");
+  $("#p-scope").value = (c.scope || []).join(", ");
   $("#p-plan-f").hidden = S.plans.length < 2;
   $("#p-plan").innerHTML = opts(S.plans); $("#p-plan").value = c.plan;
   showPanel("card"); renderChecks(); renderCardFlows(); renderFiles(); fit($("#p-title")); render();
@@ -1394,6 +1540,17 @@ $("#p-col").addEventListener("change", async (e) => {
 $("#p-phase").addEventListener("change", (e) => upd((c) => (c.phase = e.target.value)));
 $("#p-area").addEventListener("change", (e) => upd((c) => (c.area = e.target.value)));
 $("#p-prio").addEventListener("change", (e) => upd((c) => (c.priority = e.target.value)));
+$("#p-tier").addEventListener("change", (e) => upd((c) => { if (e.target.value) c.tier = e.target.value; else delete c.tier; }));
+$("#p-deps").addEventListener("change", (e) => upd((c) => {
+  const list = e.target.value.split(",").map((s) => s.trim()).filter((id) => id && id !== c.id && S.cards.some((x) => x.id === id));
+  if (list.length) c.depends = [...new Set(list)]; else delete c.depends;
+  e.target.value = (c.depends || []).join(", ");
+}));
+$("#p-scope").addEventListener("change", (e) => upd((c) => {
+  const list = e.target.value.split(",").map((s) => s.trim()).filter(Boolean);
+  if (list.length) c.scope = [...new Set(list)]; else delete c.scope;
+  e.target.value = (c.scope || []).join(", ");
+}));
 $("#p-plan").addEventListener("change", (e) => upd((c) => (c.plan = e.target.value)));
 $("#p-new-item").addEventListener("keydown", (e) => {
   if (e.key !== "Enter" || !e.target.value.trim()) return;
@@ -1480,7 +1637,7 @@ function removeItem(kind, id) {
 /* ---------- Eventos del contenido ---------- */
 const main = $("#main");
 main.addEventListener("click", (e) => {
-  if (e.target.closest("a") || view === "flujos") return;
+  if (e.target.closest("a") || view === "flujos" || view === "colmena") return;
   const di = e.target.closest(".dec"); if (di) { openDec(di.dataset.id); return; }
   const add = e.target.closest(".add"); if (add) { composing = add.dataset.key + ":" + add.dataset.id; render(); return; }
   const del = e.target.closest(".lane-del"); if (del) { delLane(del.dataset.kind, del.dataset.id); return; }
@@ -1643,8 +1800,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && flowFull && view === "flujos" && !typing) { flowFull = false; autoFit = true; render(); return; }
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") { e.preventDefault(); $("#q").focus(); }
-  if (e.key === "n" || e.key === "N") { e.preventDefault(); newItem(); }
-  if (["1", "2", "3"].includes(e.key)) setView(VIEWS[+e.key - 1]);
+  if (e.key === "n" || e.key === "N") { if (view === "colmena") return; e.preventDefault(); newItem(); }
+  if (["1", "2", "3", "4"].includes(e.key)) setView(VIEWS[+e.key - 1]);
 });
 
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !inflight && !dirty) refresh(false); });
@@ -1998,6 +2155,7 @@ function cardMenu(c) {
     { label: "Estado", icon: MI.move, sub: COL_NAMES().map((col) => ({ label: col.name, checked: c.col === col.id,
       act: async () => { if (await setCol(c, col.id)) { save(); render(); if (sel === c.id) openCard(c.id); } } })) },
     { label: "Prioridad", icon: MI.prio, sub: [["alta", "Alta"], ["media", "Media"], ["baja", "Baja"]].map(([v, l]) => ({ label: l, checked: c.priority === v, act: () => setCard(c, (x) => (x.priority = v)) })) },
+    { label: "Nivel de modelo", icon: MI.prio, sub: [["", "Sin asignar"], ["alto", "Alto"], ["medio", "Medio"], ["bajo", "Bajo"]].map(([v, l]) => ({ label: l, checked: (c.tier || "") === v, act: () => setCard(c, (x) => { if (v) x.tier = v; else delete x.tier; }) })) },
     S.phases.length && { label: "Fase", icon: MI.flag, sub: [{ id: "", name: "Sin fase" }, ...S.phases].map((f) => ({ label: f.name, checked: (c.phase || "") === f.id, act: () => setCard(c, (x) => (x.phase = f.id)) })) },
     S.plans.length > 1 && { label: "Plan", icon: MI.plan, sub: S.plans.map((p) => ({ label: p.name, checked: c.plan === p.id, act: () => setCard(c, (x) => (x.plan = p.id)) })) },
     "-",
@@ -2026,6 +2184,8 @@ function backgroundMenu() {
   if (view === "roadmap") return [
     { label: "Añadir decisión", icon: MI.plus, act: () => { composing = "dec:"; render(); } },
     { label: "Nueva fase", icon: MI.flag, act: () => $("#add-lane").click() }];
+  if (view === "colmena") return [
+    { label: "Escanear CLIs", icon: MI.fit, act: () => $("#sw-scan")?.click() }];
   return [{ label: "Nuevo flujo", icon: MI.plus, act: addFlow }];
 }
 function menuFor(t) {
@@ -2073,10 +2233,234 @@ document.addEventListener("keydown", (e) => {
   e.preventDefault(); const r = t.getBoundingClientRect(); openMenu(items, r.left + 12, r.bottom - 6, t);
 });
 
+/* ---------- Vista Colmena (runners, workers, tablero) ---------- */
+function modelTierOf(tiers, spec) {
+  for (const t of ["alto", "medio", "bajo"]) if ((tiers[t] || []).includes(spec)) return t;
+  return "";
+}
+function swarmHTML() {
+  if (swLoading && !SW) return `<div class="swarm"><div class="swarm-sec"><p class="swarm-empty">Cargando estado de la colmena…</p></div></div>`;
+  if (swError && !SW) return `<div class="swarm"><div class="swarm-sec"><p class="swarm-empty">${esc(swError)} Comprueba que <code>node plan/server.js</code> está activo y pulsa reintentar.</p><div><button class="btn" id="sw-retry" type="button">Reintentar</button></div></div></div>`;
+
+  const r = SW?.runners || { clis: [], tiers: { alto: [], medio: [], bajo: [] }, state: {}, classified: false };
+  const st = SW?.state || { running: false, workers: {}, stats: {} };
+  const holds = SW?.holds || [];
+  const board = (SW?.board || []).slice().reverse();
+  const workerList = Object.values(st.workers || {});
+  const readyCount = S.cards.filter((c) => c.col === "listo" && (!swPlan || c.plan === swPlan)).length;
+  const totalModels = (r.clis || []).reduce((n, c) => n + (c.models || []).length, 0);
+
+  const bar = `<div class="swarm-bar">
+    <div class="field">
+      <label for="sw-plan">Plan</label>
+      <select id="sw-plan"><option value="">Todos los planes</option>${S.plans.map((p) => `<option value="${esc(p.id)}"${swPlan === p.id ? " selected" : ""}>${esc(p.name)}</option>`).join("")}</select>
+    </div>
+    <div class="field">
+      <label for="sw-max">Paralelo</label>
+      <select id="sw-max">${[1, 2, 3, 4, 6].map((n) => `<option value="${n}"${swMax === n ? " selected" : ""}>${n} agente${n > 1 ? "s" : ""}</option>`).join("")}</select>
+    </div>
+    <div class="field grow">
+      <label for="sw-test">Verificación antes de integrar (opcional)</label>
+      <input class="inp" id="sw-test" value="${esc(swTest)}" placeholder="Ej.: npm test…" autocomplete="off" spellcheck="false">
+    </div>
+    <div class="swarm-actions">
+      <button class="btn" id="sw-scan" type="button" ${swScanning ? "disabled" : ""}>${swScanning ? "Escaneando…" : "Escanear CLIs"}</button>
+      ${st.running
+        ? `<button class="btn danger" id="sw-stop" type="button">Detener colmena</button>`
+        : `<button class="btn primary" id="sw-start" type="button" ${!r.classified || !readyCount ? "disabled" : ""} title="${!r.classified ? "Clasifica al menos un modelo primero" : !readyCount ? "No hay tarjetas en Listo para construir" : "Iniciar ejecución en paralelo"}">Ejecutar (${readyCount} listas)</button>`}
+    </div>
+  </div>`;
+
+  const holdsHTML = holds.length ? `<div class="hold-list" role="alert">${holds.map((h) => `<div class="hold-item">
+    <strong>HOLD ${esc(h.card || "GLOBAL")}</strong>
+    <span class="msg">${esc(h.msg || "Pausa activa")}</span>
+    <button class="btn sm" type="button" data-unhold="${esc(h.card || "")}">Liberar hold</button>
+  </div>`).join("")}</div>` : "";
+
+  const tiersHTML = ["alto", "medio", "bajo"].map((t) => {
+    const specs = r.tiers?.[t] || [];
+    const lbl = t === "alto" ? "Alto (arquitectura y contratos)" : t === "medio" ? "Medio (módulos y pantallas)" : "Bajo (tareas mecánicas)";
+    const rows = specs.map((spec) => {
+      const info = r.state?.[spec] || {};
+      const cd = info.status === "cooldown" && info.cooldownUntil && Date.parse(info.cooldownUntil) > Date.now();
+      const statusText = cd ? `Sin cuota hasta ${fmtTime(info.cooldownUntil)}` : `Listo${info.runs ? " · " + info.runs + " usos" : ""}`;
+      return `<div class="runner-row">
+        <span class="runner-spec" translate="no">${esc(spec)}</span>
+        <span class="runner-st ${cd ? "is-cd" : "is-ok"}">${esc(statusText)}</span>
+        ${cd ? `<button class="btn sm" type="button" data-ready="${esc(spec)}">Reactivar</button>` : ""}
+        <button class="btn ghost icon sm" type="button" data-rm-tier="${esc(t)}" data-spec="${esc(spec)}" title="Quitar de ${t}" aria-label="Quitar ${esc(spec)} de ${t}">${I.x}</button>
+      </div>`;
+    }).join("") || `<div class="swarm-empty">Sin modelos asignados en este nivel.</div>`;
+    return `<div class="tier-group"><div class="tier-lbl"><span>${lbl}</span><span class="count">${specs.length}</span></div><div class="runner-list">${rows}</div></div>`;
+  }).join("");
+
+  const rawClisHTML = (r.clis || []).length
+    ? `<details class="cli-raw"${!r.classified ? " open" : ""}>
+        <summary>Inventario bruto: ${r.clis.length} CLIs y ${totalModels} modelos detectados</summary>
+        <div class="cli-block">${r.clis.map((c) => `<div class="cli-card">
+          <div class="cli-top">
+            <strong translate="no">${esc(c.name)} (${esc(c.bin)})</strong>
+            <span class="swarm-sub">${c.auth ? "Auth lista" : "Sin auth"}${c.version ? " · " + esc(c.version) : ""}</span>
+          </div>
+          <div class="cli-models">${(c.models || []).map((m) => {
+            const spec = `${c.id}:${m}`, cur = modelTierOf(r.tiers || {}, spec);
+            return `<div class="model-row">
+              <span class="runner-spec" translate="no">${esc(m)}</span>
+              <select data-assign-spec="${esc(spec)}" aria-label="Nivel para ${esc(spec)}">
+                <option value=""${!cur ? " selected" : ""}>Sin nivel</option>
+                <option value="alto"${cur === "alto" ? " selected" : ""}>Alto</option>
+                <option value="medio"${cur === "medio" ? " selected" : ""}>Medio</option>
+                <option value="bajo"${cur === "bajo" ? " selected" : ""}>Bajo</option>
+              </select>
+            </div>`;
+          }).join("")}</div>
+        </div>`).join("")}</div>
+      </details>`
+    : `<p class="swarm-empty">Todavía no se escanearon los CLIs de esta máquina. Pulsa “Escanear CLIs” para detectar qué agentes y modelos tienes instalados.</p>`;
+
+  const workersSec = `<section class="swarm-sec" aria-label="Ejecución actual">
+    <div class="swarm-head">
+      <h2>Ejecución en curso</h2>
+      <span class="swarm-sub">${st.running ? `Activa en ${esc(st.baseBranch || "main")} · ${workerList.length} trabajando` : "Detenida"}${st.stats?.completed ? ` · ${st.stats.completed} hechas` : ""}</span>
+    </div>
+    ${holdsHTML}
+    ${workerList.length
+      ? `<div class="worker-list">${workerList.map((w) => `<div class="worker-row">
+          <div class="worker-top">
+            <button class="ref" type="button" data-open-card="${esc(w.cardId)}">#${esc(w.cardId)}</button>
+            <span>${esc(w.title || w.cardId)}</span>
+          </div>
+          <div class="worker-meta">
+            <span translate="no">${esc(w.runner)}</span>
+            <span>${esc(w.stage || "ejecutando")}</span>
+            <span translate="no">${esc(w.branch || "")}</span>
+            ${w.startedAt ? `<span>desde ${fmtTime(w.startedAt)}</span>` : ""}
+          </div>
+        </div>`).join("")}</div>`
+      : `<p class="swarm-empty">Ningún agente ejecutando ahora. Deja tarjetas con nivel y archivos en “Listo para construir” y pulsa Ejecutar.</p>`}
+  </section>`;
+
+  const runnersSec = `<section class="swarm-sec" aria-label="CLIs y niveles">
+    <div class="swarm-head">
+      <h2>CLIs y niveles</h2>
+      <span class="swarm-sub">${r.scannedAt ? "Barrido " + fmtTime(r.scannedAt) : "Sin barrido"}</span>
+    </div>
+    ${!r.classified && (r.clis || []).length ? `<div class="swarm-notice"><strong>Modelos sin clasificar</strong><span>El barrido detectó tus CLIs y modelos sin asignar niveles. Tu agente orquestador los clasificará en su primera ejecución, o puedes asignarlos abajo ahora mismo.</span></div>` : ""}
+    ${r.classified ? tiersHTML : ""}
+    ${rawClisHTML}
+  </section>`;
+
+  const boardSec = `<section class="swarm-sec" aria-label="Tablero compartido">
+    <div class="swarm-head">
+      <h2>Tablero compartido</h2>
+      <span class="swarm-sub">${board.length} evento${board.length === 1 ? "" : "s"}</span>
+    </div>
+    <form class="board-form" id="sw-post-form">
+      <select id="sw-post-kind" aria-label="Tipo de mensaje">
+        <option value="info">Nota</option>
+        <option value="contract">Contrato</option>
+        <option value="hold">HOLD global</option>
+      </select>
+      <input class="inp" id="sw-post-msg" aria-label="Mensaje para el tablero compartido" placeholder="Publicar aviso o contrato para los agentes…" autocomplete="off">
+      <button class="btn" type="submit">Publicar</button>
+    </form>
+    ${board.length
+      ? `<div class="board-feed" aria-live="polite">${board.map((e) => `<div class="b-entry">
+          <span class="b-ts">${esc(fmtTime(e.ts))}</span>
+          <span class="b-kind" data-k="${esc(e.kind)}">${esc(e.kind)}</span>
+          <span class="b-msg">${esc(e.msg)}${e.card || e.runner ? `<span class="b-who" translate="no">${esc([e.card, e.runner || e.agent].filter(Boolean).join(" · "))}</span>` : ""}</span>
+        </div>`).join("")}</div>`
+      : `<p class="swarm-empty">El tablero está vacío. Cuando los agentes arranquen, publicarán aquí contratos, hallazgos, cuotas y merges.</p>`}
+  </section>`;
+
+  return `<div class="swarm">${bar}<div class="swarm-grid"><div class="swarm-col">${workersSec}${runnersSec}</div><div class="swarm-col">${boardSec}</div></div></div>`;
+}
+
+main.addEventListener("click", async (e) => {
+  if (view !== "colmena") return;
+  if (e.target.closest("#sw-retry")) return loadSwarm(true);
+  const oc = e.target.closest("[data-open-card]"); if (oc) return openCard(oc.dataset.openCard);
+  if (e.target.closest("#sw-scan")) {
+    swScanning = true; render();
+    try {
+      const r = await fetch("/api/swarm/scan", { method: "POST" });
+      if (!r.ok) throw new Error(await r.text());
+      SW = await r.json(); toast("Escaneo de CLIs completado");
+    } catch (err) { toast(err.message || "Error al escanear CLIs"); }
+    swScanning = false; updateSwarmBadge(); render(); return;
+  }
+  if (e.target.closest("#sw-start")) {
+    try {
+      const r = await fetch("/api/swarm/start", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: swPlan, maxParallel: swMax, testCmd: swTest.trim(), allowUnscoped: swAllowUnscoped }),
+      });
+      if (!r.ok) throw new Error(await r.text());
+      toast("Colmena iniciada"); setTimeout(() => loadSwarm(false), 350);
+    } catch (err) { toast(err.message || "No se pudo iniciar la colmena"); }
+    return;
+  }
+  if (e.target.closest("#sw-stop")) {
+    try {
+      await fetch("/api/swarm/stop", { method: "POST" });
+      toast("Deteniendo colmena…"); setTimeout(() => loadSwarm(false), 400);
+    } catch { toast("No se pudo detener la colmena"); }
+    return;
+  }
+  const rd = e.target.closest("[data-ready]");
+  if (rd) {
+    try {
+      const r = await fetch("/api/swarm/ready", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ spec: rd.dataset.ready }) });
+      if (r.ok) { SW = await r.json(); toast("Runner reactivado"); render(); }
+    } catch {}
+    return;
+  }
+  const uh = e.target.closest("[data-unhold]");
+  if (uh) {
+    try {
+      const r = await fetch("/api/swarm/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "unhold", card: uh.dataset.unhold, msg: "Hold liberado desde la página" }) });
+      if (r.ok) { SW = await r.json(); updateSwarmBadge(); toast("Hold liberado"); render(); }
+    } catch {}
+    return;
+  }
+  const rm = e.target.closest("[data-rm-tier]");
+  if (rm && SW?.runners?.tiers) {
+    const t = rm.dataset.rmTier, spec = rm.dataset.spec;
+    const tiers = structuredClone(SW.runners.tiers);
+    tiers[t] = (tiers[t] || []).filter((x) => x !== spec);
+    const r = await fetch("/api/swarm/tiers", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tiers) });
+    if (r.ok) { SW = await r.json(); render(); }
+  }
+});
+main.addEventListener("change", async (e) => {
+  if (view !== "colmena") return;
+  if (e.target.id === "sw-plan") { swPlan = e.target.value; render(); return; }
+  if (e.target.id === "sw-max") { swMax = +e.target.value || 3; return; }
+  if (e.target.dataset.assignSpec && SW?.runners?.tiers) {
+    const spec = e.target.dataset.assignSpec, dest = e.target.value;
+    const tiers = structuredClone(SW.runners.tiers);
+    for (const t of ["alto", "medio", "bajo"]) tiers[t] = (tiers[t] || []).filter((x) => x !== spec);
+    if (dest) tiers[dest].push(spec);
+    const r = await fetch("/api/swarm/tiers", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tiers) });
+    if (r.ok) { SW = await r.json(); render(); toast(dest ? `${spec} → ${dest}` : `${spec} quitado`); }
+  }
+});
+main.addEventListener("input", (e) => {
+  if (view === "colmena" && e.target.id === "sw-test") swTest = e.target.value;
+});
+main.addEventListener("submit", async (e) => {
+  if (e.target.id !== "sw-post-form") return;
+  e.preventDefault();
+  const kind = $("#sw-post-kind").value, msg = $("#sw-post-msg").value.trim();
+  if (!msg) return;
+  const r = await fetch("/api/swarm/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, msg }) });
+  if (r.ok) { SW = await r.json(); updateSwarmBadge(); render(); toast("Publicado en el tablero"); }
+});
+
 const fromHash = location.hash.slice(1);
 let saved = null; try { saved = localStorage.getItem(LS + "-view"); } catch {}
 view = fromHash === "recursos" ? "roadmap" : VIEWS.includes(fromHash) ? fromHash : VIEWS.includes(saved) ? saved : "board";
-load().then(() => { renderFilters(); render(); listen(); });
+load().then(() => { renderFilters(); render(); listen(); loadSwarm(false); });
 </script>
 </body>
 </html>

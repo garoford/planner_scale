@@ -25,13 +25,18 @@ fi
 
 if [ -d "$DEST" ]; then
   action="actualizado"
-  [ -f "$DEST/data/plan.json" ] && cp "$DEST/data/plan.json" "$tmp/plan.json.keep"
+  for keep in plan.json runners.json board.jsonl; do
+    [ -f "$DEST/data/$keep" ] && cp "$DEST/data/$keep" "$tmp/$keep.keep"
+  done
 else
   action="instalado"
 fi
 
 mkdir -p "$DEST"
 cp -R "$src/." "$DEST/"
+for keep in runners.json board.jsonl; do
+  [ -f "$tmp/$keep.keep" ] && cp "$tmp/$keep.keep" "$DEST/data/$keep"
+done
 if [ -f "$tmp/plan.json.keep" ]; then
   cp "$tmp/plan.json.keep" "$DEST/data/plan.json"
 elif command -v node >/dev/null 2>&1; then
@@ -40,6 +45,11 @@ elif command -v node >/dev/null 2>&1; then
     const fs = require("fs"), f = process.argv[1], p = JSON.parse(fs.readFileSync(f, "utf8"));
     if (!p.project) { p.project = process.env.PROJECT_NAME; fs.writeFileSync(f, JSON.stringify(p, null, 2) + "\n"); }
   ' "$DEST/data/plan.json"
+fi
+
+# Barrido bruto de CLIs de agentes y modelos disponibles en esta máquina (sin clasificar tiers).
+if command -v node >/dev/null 2>&1 && [ -f "$DEST/runners.js" ] && [ -z "${PLANNER_NO_SCAN:-}" ]; then
+  node "$DEST/runners.js" scan --quiet || true
 fi
 
 # Contexto: que el agente del proyecto sepa que plan/ existe.

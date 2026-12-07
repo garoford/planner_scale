@@ -6,20 +6,31 @@ desde la raíz del proyecto.
 ## Archivos
 - `data/plan.json`: el plan. Cámbialo con la CLI; a mano solo lo que la CLI no cubre (ver abajo).
 - `data/files/`: adjuntos de las tarjetas.
-- `cli.js`: lee y cambia el plan, valida cada cambio.
+- `data/runners.json`: inventario local de CLIs, modelos y cuotas (ignorado por git).
+- `data/board.jsonl`: muro append-only de contratos, hallazgos y holds entre agentes.
+- `cli.js`: lee y cambia el plan con lock atómico, valida cada cambio.
+- `runners.js` + `swarm.js`: barrido de CLIs y ejecución paralela en git worktrees.
 - `server.js` + `index.html`: la página, `node plan/server.js` → http://localhost:5171 (`PORT` para cambiarlo).
-  Se actualiza sola cuando cambia `plan.json`.
+  Se actualiza sola cuando cambia `plan.json` o el estado de la colmena.
 - `vendor/mermaid.min.js`: no lo toques.
 
 ## CLI (`node plan/cli.js …`)
 - Sin argumentos: resumen de todo. Úsalo en vez de leer el JSON. `--plan <id>`: solo el tablero de ese plan.
 - `ver <id>`: detalle. Ids: `c` tarjeta, `d` decisión, `fl` flujo.
-- `nueva "título" --col <col> [--plan <id>] [--area <id>] [--fase <id>] [--prio alta|media|baja] [--nota "…"] [--flujo <id>]`
+- `nueva "título" --col <col> [--plan <id>] [--area <id>] [--fase <id>] [--prio alta|media|baja] [--tier alto|medio|bajo] [--deps c1,c2] [--scope ruta1,ruta2] [--nota "…"] [--flujo <id>]`
 - `mover <id> <col>` · `check <id> <n|texto> [off]` · `paso <id> "texto"` · `nota <id> "texto"` · `set <id> <campo> "valor"`
 - `decidir "decisión" [--por "motivo"] [--area <id>] [--ref <enlace|ruta>] [--tarjeta <id>]`
 - `plan "Nombre"`: crea un plan.
 - `adjuntar <id> "ruta" […]`: png, jpg, gif, webp, avif o PDF. `limpiar`: borra adjuntos huérfanos.
 - `validar`: después de editar el JSON a mano.
+- Colmena y runners:
+  - `runners [--raw]`: muestra los niveles (`alto`, `medio`, `bajo`) y cuotas/cooldowns cacheados; con `--raw` muestra el inventario bruto.
+  - `scan`: vuelve a barrer CLIs y modelos de la máquina (no clasifica niveles).
+  - `tier <alto|medio|bajo> <cli:modelo> […]`: clasifica modelos en un nivel (`clear` lo vacía).
+  - `cooldown <cli:modelo> [min]` · `ready <cli:modelo>`: pausa o reactiva un runner.
+  - `board [--limit N]` · `post <info|contract|discovery|hold|unhold|error> "msg" [--tarjeta cN]`
+  - `hold [cN] "motivo"` · `unhold [cN]`: detiene o libera una tarjeta o toda la colmena.
+  - `swarm [--plan <id>] [--max N] [--test "cmd"] [--dry-run]`: lanza la ejecución paralela.
 
 Fases, áreas, flujos y el nombre del proyecto se editan en `plan.json`: escribe a un `.tmp`, haz rename y
 ejecuta `validar`. Ids nuevos: siguiente número del prefijo. Fechas: `YYYY-MM-DD`.
@@ -58,6 +69,14 @@ Si el resumen dice «Plan vacío»:
 
 Trabajo nuevo: `nueva`, no lo hagas sin registrar. Dudas: `nota <id> "Duda: …"` y pregunta.
 
+## Ejecución en paralelo (colmena)
+- Al planificar para ejecución paralela, añade a cada tarjeta de `listo`:
+  - `--tier alto|medio|bajo`: `alto` para arquitectura, contratos, seguridad y primer ejemplo de cada patrón; `medio` para módulos que siguen un patrón ya hecho; `bajo` para tareas mecánicas.
+  - `--deps c1,c2`: tarjetas previas obligatorias.
+  - `--scope ruta1,ruta2`: archivos o carpetas que la tarjeta posee en exclusiva (Single Owner). Dos tarjetas con `scope` solapado no corren a la vez; las disjuntas corren en paralelo en git worktrees aislados y un integrador único las fusiona una por una.
+- **Primera orquestación (clasificación única):** ejecuta `node plan/cli.js runners` (no re-escanees en cada ejecución). Si el inventario está sin clasificar, revisa los modelos brutos detectados y clasifícalos una sola vez con `node plan/cli.js tier alto …`, `tier medio …` y `tier bajo …`.
+- **Cuotas y bloqueos:** el ejecutor omite runners en cooldown y reencola al siguiente del mismo nivel si alguno agota cuota. Si una tarjeta queda bloqueada o falta una decisión, usa `hold <id> "motivo"` y detente sin improvisar; publica contratos o hallazgos útiles para las siguientes olas con `post contract "…" --tarjeta <id>`.
+
 ## Esquema de plan.json
 ```
 project, guide[texto]
@@ -65,7 +84,7 @@ columns[{id,name}]          las 5 de arriba no se borran
 phases[{id,name,goal}]
 areas[{id,name,hue}]
 plans[{id,name}]
-cards[{id,col,plan,phase,area,priority,title,notes,checklist[{t,done}],files[{file,name,added}]}]
+cards[{id,col,plan,phase,area,priority,tier?,depends?,scope?,lease?,title,notes,checklist[{t,done}],files[{file,name,added}]}]
 decisions[{id,text,why,area,ref,date}]
 flows[{id,title,area,description,source,updated,cards[cardId]}]
 ```

@@ -1,0 +1,6 @@
+# Archivos locales de ejecución y máquina (no se suben al repo del proyecto)
+data/.lock
+data/runners.json
+data/swarm.json
+data/logs/
+data/.worktrees/

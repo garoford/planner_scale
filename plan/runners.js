@@ -1,0 +1,635 @@
+#!/usr/bin/env node
+// Escáner bruto de CLIs de agentes + registro de clasificación (alto/medio/bajo) + circuit breaker de cuotas.
+// Sin dependencias: solo Node estándar.
+//   node plan/runners.js scan [--quiet]       detecta CLIs instalados y sus modelos (sin clasificar)
+//   node plan/runners.js list [--raw]         muestra estado de tiers y cuotas (o modelos brutos)
+//   node plan/runners.js tier <nivel> <spec…> clasifica specs (<cli>:<modelo>) en alto|medio|bajo
+//   node plan/runners.js cooldown <spec> [min] [--motivo "…"]
+//   node plan/runners.js ready <spec>
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { execFile } = require("child_process");
+const { DATA_DIR, TIERS } = require("./store");
+
+const RUNNERS_FILE = process.env.PLANNER_RUNNERS || path.join(DATA_DIR, "runners.json");
+const HOME = os.homedir();
+
+function execAsync(bin, args, timeoutMs = 4500) {
+  return new Promise((resolve) => {
+    execFile(bin, args, { timeout: timeoutMs, maxBuffer: 2 * 1024 * 1024, env: process.env }, (err, stdout, stderr) => {
+      resolve({
+        ok: !err,
+        code: err && typeof err.code === "number" ? err.code : err ? 1 : 0,
+        stdout: String(stdout || ""),
+        stderr: String(stderr || ""),
+        out: String(stdout || "") + "\n" + String(stderr || ""),
+      });
+    });
+  });
+}
+
+function whichSync(bin) {
+  const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+  for (const d of dirs) {
+    const full = path.join(d, bin);
+    try {
+      fs.accessSync(full, fs.constants.X_OK);
+      if (fs.statSync(full).isFile()) return full;
+    } catch {}
+  }
+  return null;
+}
+
+const exists = (...parts) => {
+  try { return fs.existsSync(path.join(...parts)); } catch { return false; }
+};
+
+function readJsonSafe(file) {
+  try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
+}
+
+function firstLine(s) {
+  return String(s || "").split(/\r?\n/).map((l) => l.trim()).find(Boolean) || "";
+}
+
+function uniq(arr) {
+  return [...new Set(arr.filter(Boolean))];
+}
+
+/* ---------- Detectores brutos por CLI (sin inventar tiers) ---------- */
+
+async function probeClaude() {
+  const binPath = whichSync("claude");
+  if (!binPath) return null;
+  const ver = await execAsync("claude", ["--version"], 3000);
+  const auth = Boolean(
+    process.env.ANTHROPIC_API_KEY ||
+    exists(HOME, ".claude", ".credentials.json") ||
+    exists(HOME, ".claude.json") ||
+    exists(HOME, ".claude", "settings.json")
+  );
+  const models = [];
+  const cfg = readJsonSafe(path.join(HOME, ".claude", "settings.json"));
+  if (cfg && typeof cfg.model === "string" && cfg.model.trim()) models.push(cfg.model.trim());
+  // Claude Code no tiene subcomando `models`; expone alias oficiales para --model
+  models.push("opus", "sonnet", "haiku");
+  return {
+    id: "claude",
+    name: "Claude Code",
+    bin: "claude",
+    path: binPath,
+    version: firstLine(ver.out),
+    auth,
+    models: uniq(models),
+    modelSource: "config+aliases",
+  };
+}
+
+async function probeGemini() {
+  const binPath = whichSync("gemini");
+  if (!binPath) return null;
+  const ver = await execAsync("gemini", ["--version"], 3000);
+  const auth = Boolean(
+    process.env.GEMINI_API_KEY ||
+    process.env.GOOGLE_API_KEY ||
+    exists(HOME, ".gemini", "oauth_creds.json") ||
+    exists(HOME, ".gemini", "settings.json")
+  );
+  const models = [];
+  const cfg = readJsonSafe(path.join(HOME, ".gemini", "settings.json"));
+  const cfgModel = cfg && (typeof cfg.model === "string" ? cfg.model : cfg.model?.name || cfg.selectedModel);
+  if (cfgModel && typeof cfgModel === "string") models.push(cfgModel.trim());
+  const list = await execAsync("gemini", ["--list-models"], 3000);
+  if (list.ok) {
+    for (const line of list.stdout.split(/\r?\n/)) {
+      const m = line.trim().match(/^[-*]?\s*([a-z0-9][a-z0-9._:/-]{2,})/i);
+      if (m && !/^available|^models|^usage/i.test(m[1])) models.push(m[1]);
+    }
+  }
+  if (!models.length) models.push("default");
+  return {
+    id: "gemini",
+    name: "Gemini CLI",
+    bin: "gemini",
+    path: binPath,
+    version: firstLine(ver.out),
+    auth,
+    models: uniq(models),
+    modelSource: list.ok ? "cli" : "config",
+  };
+}
+
+async function probeCodex() {
+  const binPath = whichSync("codex");
+  if (!binPath) return null;
+  const ver = await execAsync("codex", ["--version"], 3000);
+  const auth = Boolean(
+    process.env.OPENAI_API_KEY ||
+    exists(HOME, ".codex", "auth.json") ||
+    exists(HOME, ".codex", "config.toml")
+  );
+  const models = [];
+  try {
+    const toml = fs.readFileSync(path.join(HOME, ".codex", "config.toml"), "utf8");
+    const m = toml.match(/^\s*model\s*=\s*["']([^"']+)["']/m);
+    if (m) models.push(m[1].trim());
+  } catch {}
+  const cache = readJsonSafe(path.join(HOME, ".codex", "models_cache.json"));
+  if (cache && Array.isArray(cache.models)) {
+    for (const item of cache.models) {
+      const slug = typeof item === "string" ? item : item?.slug || item?.id;
+      if (slug) models.push(slug);
+    }
+  }
+  if (!models.length) models.push("default");
+  return {
+    id: "codex",
+    name: "Codex CLI",
+    bin: "codex",
+    path: binPath,
+    version: firstLine(ver.out),
+    auth,
+    models: uniq(models),
+    modelSource: models.length > 1 ? "cache" : "config",
+  };
+}
+
+async function probeOpencode() {
+  const binPath = whichSync("opencode");
+  if (!binPath) return null;
+  const [ver, list] = await Promise.all([
+    execAsync("opencode", ["--version"], 3000),
+    execAsync("opencode", ["models"], 4500),
+  ]);
+  const auth = Boolean(
+    exists(HOME, ".local", "share", "opencode", "auth.json") ||
+    exists(HOME, ".config", "opencode", "opencode.json") ||
+    process.env.OPENAI_API_KEY ||
+    process.env.ANTHROPIC_API_KEY ||
+    process.env.OPENROUTER_API_KEY
+  );
+  const models = [];
+  if (list.ok) {
+    for (const raw of list.stdout.split(/\r?\n/)) {
+      const l = raw.trim();
+      if (!l || /\s/.test(l) || /^available|^models|^provider/i.test(l)) continue;
+      models.push(l);
+    }
+  }
+  if (!models.length) models.push("default");
+  return {
+    id: "opencode",
+    name: "OpenCode",
+    bin: "opencode",
+    path: binPath,
+    version: firstLine(ver.out),
+    auth,
+    models: uniq(models),
+    modelSource: list.ok ? "cli" : "fallback",
+  };
+}
+
+async function probePi() {
+  const binPath = whichSync("pi");
+  if (!binPath) return null;
+  const [ver, list] = await Promise.all([
+    execAsync("pi", ["--version"], 3000),
+    execAsync("pi", ["--list-models"], 4500),
+  ]);
+  const auth = Boolean(
+    exists(HOME, ".pi", "agent", "auth.json") ||
+    exists(HOME, ".pi", "agent", "settings.json") ||
+    process.env.ANTHROPIC_API_KEY ||
+    process.env.OPENAI_API_KEY ||
+    process.env.GEMINI_API_KEY
+  );
+  const models = [];
+  const meta = {};
+  if (list.ok) {
+    for (const raw of list.stdout.split(/\r?\n/)) {
+      const l = raw.trim();
+      if (!l || /^provider\s+model/i.test(l) || /^[-=]+/.test(l)) continue;
+      const cols = l.split(/\s+/);
+      if (cols.length >= 2) {
+        const id = `${cols[0]}/${cols[1]}`;
+        models.push(id);
+        if (cols[2]) meta[id] = { context: cols[2], thinking: cols[4] === "yes" };
+      }
+    }
+  }
+  if (!models.length) models.push("default");
+  return {
+    id: "pi",
+    name: "Pi",
+    bin: "pi",
+    path: binPath,
+    version: firstLine(ver.out),
+    auth,
+    models: uniq(models),
+    ...(Object.keys(meta).length ? { modelMeta: meta } : {}),
+    modelSource: list.ok ? "cli" : "fallback",
+  };
+}
+
+// Grok Build suele instalarse como binario `agent` (y/o alias `grok`).
+// Comprobamos `--version` / `--help` para verificar que realmente es Grok Build y no otro `agent`.
+async function probeGrokBuild() {
+  let chosen = null;
+  let versionLine = "";
+  for (const bin of ["agent", "grok"]) {
+    const binPath = whichSync(bin);
+    if (!binPath) continue;
+    const ver = await execAsync(bin, ["--version"], 3000);
+    let combined = ver.out;
+    if (!/\bgrok\b|grok build/i.test(combined)) {
+      const help = await execAsync(bin, ["--help"], 3000);
+      combined += "\n" + help.out;
+    }
+    if (/\bgrok\b|grok build/i.test(combined)) {
+      chosen = { bin, path: binPath };
+      versionLine = firstLine(ver.out) || "grok";
+      break;
+    }
+  }
+  if (!chosen) return null;
+  const list = await execAsync(chosen.bin, ["models"], 4500);
+  const out = list.out;
+  const loggedIn = /logged in/i.test(out);
+  const auth = Boolean(loggedIn || process.env.XAI_API_KEY || exists(HOME, ".grok", "agent_id"));
+  const models = [];
+  let defaultModel = "";
+  for (const raw of out.split(/\r?\n/)) {
+    const dm = raw.match(/^\s*Default model:\s*(\S+)/i);
+    if (dm) { defaultModel = dm[1].trim(); continue; }
+    const m = raw.match(/^\s*[-*]\s+([a-z0-9][a-z0-9._:/-]*)/i);
+    if (m && m[1] !== "default") models.push(m[1].trim());
+  }
+  if (defaultModel) models.unshift(defaultModel);
+  if (!models.length) models.push("default");
+  return {
+    id: "grok",
+    name: "Grok Build",
+    bin: chosen.bin,
+    path: chosen.path,
+    version: versionLine,
+    auth,
+    ...(defaultModel ? { defaultModel } : {}),
+    models: uniq(models),
+    modelSource: list.ok ? "cli" : "fallback",
+  };
+}
+
+/* ---------- Persistencia de runners.json ---------- */
+
+function defaultData() {
+  return {
+    version: 1,
+    scannedAt: null,
+    classified: false,
+    clis: [],
+    tiers: { alto: [], medio: [], bajo: [] },
+    state: {},
+  };
+}
+
+function readRunners() {
+  try {
+    const d = JSON.parse(fs.readFileSync(RUNNERS_FILE, "utf8"));
+    d.clis ||= [];
+    d.tiers ||= { alto: [], medio: [], bajo: [] };
+    for (const t of TIERS) d.tiers[t] = Array.isArray(d.tiers[t]) ? d.tiers[t] : [];
+    d.state ||= {};
+    d.classified = Boolean(TIERS.some((t) => d.tiers[t].length > 0));
+    expireCooldowns(d);
+    return d;
+  } catch {
+    return defaultData();
+  }
+}
+
+function writeRunners(d) {
+  fs.mkdirSync(path.dirname(RUNNERS_FILE), { recursive: true });
+  d.classified = Boolean(TIERS.some((t) => (d.tiers[t] || []).length > 0));
+  const tmp = `${RUNNERS_FILE}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(d, null, 2) + "\n");
+  fs.renameSync(tmp, RUNNERS_FILE);
+  return d;
+}
+
+function expireCooldowns(d) {
+  const now = Date.now();
+  let changed = false;
+  for (const [k, st] of Object.entries(d.state || {})) {
+    if (st.status === "cooldown" && st.cooldownUntil && Date.parse(st.cooldownUntil) <= now) {
+      st.status = "ready";
+      st.cooldownUntil = null;
+      st.reason = "";
+      changed = true;
+    }
+  }
+  return changed;
+}
+
+async function scan() {
+  const prev = readRunners();
+  const found = (await Promise.all([
+    probeClaude(),
+    probeGemini(),
+    probeCodex(),
+    probeOpencode(),
+    probePi(),
+    probeGrokBuild(),
+  ])).filter(Boolean);
+
+  const next = {
+    version: 1,
+    scannedAt: new Date().toISOString(),
+    classified: prev.classified,
+    clis: found,
+    tiers: prev.tiers,
+    state: prev.state,
+  };
+  return writeRunners(next);
+}
+
+/* ---------- Clasificación (la hace la IA en su primera orquestación o el usuario) ---------- */
+
+function parseSpec(spec) {
+  const s = String(spec || "").trim();
+  const idx = s.indexOf(":");
+  if (idx < 0) return { cli: s, model: "default", spec: `${s}:default` };
+  const cli = s.slice(0, idx).trim();
+  const model = s.slice(idx + 1).trim() || "default";
+  return { cli, model, spec: `${cli}:${model}` };
+}
+
+function normalizeSpecList(d, specs) {
+  const cliIds = new Set(d.clis.map((c) => c.id));
+  const out = [];
+  for (const raw of specs) {
+    const { cli, spec } = parseSpec(raw);
+    if (!cli) continue;
+    if (cliIds.size && !cliIds.has(cli)) {
+      throw new Error(`CLI "${cli}" no detectado (disponibles: ${[...cliIds].join(", ")})`);
+    }
+    if (!out.includes(spec)) out.push(spec);
+  }
+  return out;
+}
+
+function setTier(tier, specs) {
+  if (!TIERS.includes(tier)) throw new Error(`Nivel "${tier}" inválido (usa: alto, medio, bajo)`);
+  const d = readRunners();
+  d.tiers[tier] = specs.length === 1 && specs[0] === "clear" ? [] : normalizeSpecList(d, specs);
+  return writeRunners(d);
+}
+
+function setAllTiers(tiersObj) {
+  const d = readRunners();
+  for (const t of TIERS) {
+    if (Array.isArray(tiersObj[t])) d.tiers[t] = normalizeSpecList(d, tiersObj[t]);
+  }
+  return writeRunners(d);
+}
+
+/* ---------- Circuit breaker de cuotas y balanceo ---------- */
+
+const QUOTA_RE = /\b(429|rate[ _-]?limit|too many requests|quota[ _-]?exceeded|usage limit|credit balance|insufficient_quota|overloaded_error|capacity|limit reached|resets? (in|at))\b/i;
+
+function isQuotaError(output, code = 1) {
+  if (code === 0) return false;
+  return QUOTA_RE.test(String(output || ""));
+}
+
+function parseCooldownMs(output, fallbackMin = 30) {
+  const txt = String(output || "");
+  // "in 2h 15m", "in 45 minutes", "retry after 120s"
+  const hm = txt.match(/\b(?:in|after)\s+(?:(\d+)\s*h(?:ours?|rs?)?\s*)?(?:(\d+)\s*m(?:in(?:utes?|s)?)?\s*)?(?:(\d+)\s*s(?:ec(?:onds?|s)?)?)?/i);
+  if (hm && (hm[1] || hm[2] || hm[3])) {
+    const ms = ((+hm[1] || 0) * 3600 + (+hm[2] || 0) * 60 + (+hm[3] || 0)) * 1000;
+    if (ms >= 10_000) return Math.min(ms, 24 * 3600 * 1000);
+  }
+  const retrySec = txt.match(/retry[- ]after[:\s]+(\d+)/i);
+  if (retrySec) return Math.min(Math.max(+retrySec[1] * 1000, 60_000), 24 * 3600 * 1000);
+  const iso = txt.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z/);
+  if (iso) {
+    const delta = Date.parse(iso[0]) - Date.now();
+    if (delta > 30_000 && delta < 24 * 3600 * 1000) return delta;
+  }
+  return Math.max(1, fallbackMin) * 60 * 1000;
+}
+
+function getRunnerState(d, spec) {
+  const key = parseSpec(spec).spec;
+  d.state[key] ||= { status: "ready", cooldownUntil: null, reason: "", runs: 0, failures: 0, lastUsed: null, lastDurationMs: null };
+  return d.state[key];
+}
+
+function markCooldown(spec, { reason = "rate_limit", minutes = null, output = "" } = {}) {
+  const d = readRunners();
+  const key = parseSpec(spec).spec;
+  const st = getRunnerState(d, key);
+  const ms = minutes != null ? Math.max(1, Number(minutes)) * 60 * 1000 : parseCooldownMs(output, 30);
+  st.status = "cooldown";
+  st.cooldownUntil = new Date(Date.now() + ms).toISOString();
+  st.reason = reason;
+  st.failures = (st.failures || 0) + 1;
+  writeRunners(d);
+  return { spec: key, cooldownUntil: st.cooldownUntil, minutes: Math.round(ms / 60000) };
+}
+
+function markReady(spec) {
+  const d = readRunners();
+  const key = parseSpec(spec).spec;
+  const st = getRunnerState(d, key);
+  st.status = "ready";
+  st.cooldownUntil = null;
+  st.reason = "";
+  return writeRunners(d);
+}
+
+function markRunResult(spec, { ok, durationMs }) {
+  const d = readRunners();
+  const key = parseSpec(spec).spec;
+  const st = getRunnerState(d, key);
+  st.runs = (st.runs || 0) + 1;
+  st.lastUsed = new Date().toISOString();
+  st.lastDurationMs = durationMs || null;
+  if (!ok) st.failures = (st.failures || 0) + 1;
+  return writeRunners(d);
+}
+
+function pickRunner(tier, { exclude = [], allowFallbackTier = false, inFlight = {} } = {}) {
+  const d = readRunners();
+  if (expireCooldowns(d)) writeRunners(d);
+  const cliMap = new Map(d.clis.map((c) => [c.id, c]));
+  const excluded = new Set(exclude.map((s) => parseSpec(s).spec));
+  const order = allowFallbackTier
+    ? (tier === "bajo" ? ["bajo", "medio", "alto"] : tier === "medio" ? ["medio", "alto"] : ["alto"])
+    : [tier];
+
+  for (const t of order) {
+    const candidates = (d.tiers[t] || [])
+      .map((raw) => parseSpec(raw))
+      .filter((p) => {
+        if (excluded.has(p.spec)) return false;
+        const cli = cliMap.get(p.cli);
+        if (!cli || cli.auth === false) return false;
+        const st = d.state[p.spec];
+        if (st && st.status === "cooldown" && st.cooldownUntil && Date.parse(st.cooldownUntil) > Date.now()) return false;
+        return true;
+      })
+      .sort((a, b) => {
+        const ia = inFlight[a.spec] || 0, ib = inFlight[b.spec] || 0;
+        if (ia !== ib) return ia - ib;
+        const sa = d.state[a.spec] || { runs: 0, lastUsed: "" };
+        const sb = d.state[b.spec] || { runs: 0, lastUsed: "" };
+        if ((sa.runs || 0) !== (sb.runs || 0)) return (sa.runs || 0) - (sb.runs || 0);
+        return String(sa.lastUsed || "").localeCompare(String(sb.lastUsed || ""));
+      });
+    if (candidates.length) {
+      const pick = candidates[0];
+      return { ...pick, tier: t, cliObj: cliMap.get(pick.cli) };
+    }
+  }
+  return null;
+}
+
+/* ---------- Adaptador headless por CLI ---------- */
+
+function buildCommand(cliObj, model, prompt) {
+  const m = model && model !== "default" ? model : "";
+  const bin = cliObj.bin || cliObj.id;
+  switch (cliObj.id) {
+    case "claude":
+      return {
+        bin,
+        args: ["-p", prompt, ...(m ? ["--model", m] : []), "--permission-mode", "bypassPermissions", "--no-session-persistence"],
+      };
+    case "gemini":
+      return {
+        bin,
+        args: ["-p", prompt, ...(m ? ["-m", m] : []), "-y"],
+      };
+    case "codex":
+      return {
+        bin,
+        args: ["exec", "--full-auto", "--ephemeral", ...(m ? ["-m", m] : []), prompt],
+      };
+    case "opencode":
+      return {
+        bin,
+        args: ["run", ...(m ? ["-m", m] : []), prompt],
+      };
+    case "pi":
+      return {
+        bin,
+        args: ["-p", "--no-session", ...(m ? ["--model", m] : []), prompt],
+      };
+    case "grok":
+      return {
+        bin,
+        args: ["-p", prompt, ...(m ? ["-m", m] : []), "--always-approve", "--no-memory", "--no-subagents"],
+      };
+    default:
+      // Soporte para runners custom (p. ej. pruebas o CLIs añadidos a mano en runners.json)
+      if (Array.isArray(cliObj.argsTemplate)) {
+        return {
+          bin,
+          args: cliObj.argsTemplate.map((a) => a.replace(/\{prompt\}/g, prompt).replace(/\{model\}/g, m)),
+        };
+      }
+      return { bin, args: ["-p", prompt] };
+  }
+}
+
+/* ---------- Salida legible para consola / agentes ---------- */
+
+function formatSummary(d, { raw = false } = {}) {
+  const lines = [];
+  if (!d.clis.length) {
+    return "Sin CLIs detectados. Ejecuta: node plan/cli.js scan";
+  }
+  const totalModels = d.clis.reduce((n, c) => n + (c.models || []).length, 0);
+  lines.push(`# Runners · escaneado ${(d.scannedAt || "nunca").slice(0, 16).replace("T", " ")} · ${d.clis.length} CLIs, ${totalModels} modelos`);
+
+  if (!d.classified || raw) {
+    lines.push(d.classified ? "\n## Inventario bruto (CLIs y modelos)" : "\n## Sin clasificar todavía (clasifica en alto / medio / bajo con: node plan/cli.js tier <nivel> <cli:modelo>…)");
+    for (const c of d.clis) {
+      lines.push(`- ${c.id} (${c.name} · bin: ${c.bin} · ${c.auth ? "auth ok" : "sin auth"} · ${c.version || ""})`);
+      lines.push(`  modelos (${c.models.length}): ${c.models.join(", ")}`);
+    }
+  }
+
+  if (d.classified) {
+    lines.push("\n## Tiers clasificados");
+    for (const t of TIERS) {
+      const items = (d.tiers[t] || []).map((spec) => {
+        const st = d.state[spec];
+        if (st && st.status === "cooldown" && st.cooldownUntil) {
+          const until = st.cooldownUntil.slice(11, 16) + " UTC";
+          return `${spec} (cooldown hasta ${until})`;
+        }
+        return `${spec} (ready${st && st.runs ? ` · ${st.runs}` : ""})`;
+      });
+      lines.push(`- ${t.padEnd(5)}: ${items.length ? items.join(" · ") : "(vacío)"}`);
+    }
+  }
+  return lines.join("\n");
+}
+
+if (require.main === module) {
+  (async () => {
+    const [cmd = "list", ...args] = process.argv.slice(2);
+    if (cmd === "scan") {
+      const quiet = args.includes("--quiet");
+      const d = await scan();
+      const total = d.clis.reduce((n, c) => n + c.models.length, 0);
+      if (quiet) {
+        const names = d.clis.map((c) => `${c.id}(${c.models.length})`).join(", ") || "ninguno";
+        console.log(`CLIs detectados: ${names} (${total} modelos en ${path.relative(process.cwd(), RUNNERS_FILE)})`);
+      } else {
+        console.log(formatSummary(d, { raw: true }));
+      }
+      return;
+    }
+    if (cmd === "list") {
+      const d = readRunners();
+      console.log(formatSummary(d, { raw: args.includes("--raw") }));
+      return;
+    }
+    if (cmd === "tier") {
+      const [nivel, ...specs] = args;
+      if (!nivel || !specs.length) { console.error("Uso: runners.js tier <alto|medio|bajo> <cli:modelo>…"); process.exit(1); }
+      const d = setTier(nivel, specs);
+      console.log(`✓ tier ${nivel}: ${d.tiers[nivel].join(", ") || "(vacío)"}`);
+      return;
+    }
+    if (cmd === "cooldown") {
+      const spec = args[0];
+      const mins = args[1] && /^\d+$/.test(args[1]) ? +args[1] : 30;
+      if (!spec) { console.error("Uso: runners.js cooldown <cli:modelo> [minutos]"); process.exit(1); }
+      const r = markCooldown(spec, { minutes: mins, reason: "manual" });
+      console.log(`✓ ${r.spec} en cooldown ${r.minutes} min (hasta ${r.cooldownUntil})`);
+      return;
+    }
+    if (cmd === "ready") {
+      const spec = args[0];
+      if (!spec) { console.error("Uso: runners.js ready <cli:modelo>"); process.exit(1); }
+      markReady(spec);
+      console.log(`✓ ${parseSpec(spec).spec} marcado como ready`);
+      return;
+    }
+    console.error("Comandos: scan, list [--raw], tier <alto|medio|bajo> <cli:modelo>…, cooldown, ready");
+    process.exit(1);
+  })().catch((e) => { console.error("✗ " + e.message); process.exit(1); });
+}
+
+module.exports = {
+  RUNNERS_FILE,
+  scan, readRunners, writeRunners,
+  parseSpec, setTier, setAllTiers,
+  isQuotaError, parseCooldownMs, markCooldown, markReady, markRunResult, pickRunner,
+  buildCommand, formatSummary,
+};
