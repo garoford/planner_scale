@@ -49,13 +49,22 @@ function execShell(cmd, cwd, timeoutMs = 180_000) {
   });
 }
 
-function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd }) {
+function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handoff = null }) {
   const cliPath = path.join(repoRoot, "plan", "cli.js");
   const lines = [
     `Ejecuta la tarjeta #${card.id}: ${card.title}`,
-    `Nivel: ${card.tier || "medio"} · Prioridad: ${card.priority || "media"}`,
+    `Nivel: ${card.tier || "medio"}${card.effort ? ` · Razonamiento: ${card.effort}` : ""} · Prioridad: ${card.priority || "media"}`,
     card.scope?.length ? `Scope exclusivo (Single Owner, no modifiques archivos fuera de estas rutas): ${card.scope.join(", ")}` : "Scope: exclusivo (sin solape paralelo).",
   ];
+  if (handoff) {
+    lines.push(
+      "\n## Relevo por cuota (handoff en caliente)",
+      `El agente anterior (${handoff.prevRunner}) se quedó sin tokens/cuota a mitad de esta tarjeta.`,
+      handoff.hadChanges
+        ? "Tu worktree CONSERVA el avance parcial del agente anterior. Antes de reescribir nada, revisa `git status`, `git log -n 3` y `git diff`, conserva lo útil y completa los pasos pendientes del checklist."
+        : "El agente anterior falló antes de dejar cambios; ejecuta la tarjeta desde el estado actual del worktree.",
+    );
+  }
   if (card.notes) lines.push(`\n## Notas de la tarjeta\n${card.notes}`);
   if (card.checklist?.length) {
     lines.push("\n## Checklist");
@@ -150,22 +159,26 @@ async function cleanupWorktree(repoRoot, wtPath, branch, deleteBranch) {
   if (deleteBranch) await execGit(["branch", "-D", branch], repoRoot);
 }
 
-async function prepareWorktree(repoRoot, cardId) {
+async function prepareWorktree(repoRoot, cardId, { reuse = false } = {}) {
   fs.mkdirSync(WORKTREES_DIR, { recursive: true });
   const wtPath = path.join(WORKTREES_DIR, cardId);
   const branch = `plan/${cardId}`;
+  if (reuse && fs.existsSync(wtPath)) {
+    const ok = await execGit(["rev-parse", "--is-inside-work-tree"], wtPath);
+    if (ok.ok) return { wtPath, branch, reused: true };
+  }
   await cleanupWorktree(repoRoot, wtPath, branch, true);
   const res = await execGit(["worktree", "add", "-b", branch, wtPath, "HEAD"], repoRoot);
   if (!res.ok) throw new Error(`No se pudo crear worktree ${branch}: ${res.out}`);
-  return { wtPath, branch };
+  return { wtPath, branch, reused: false };
 }
 
-function spawnRunnerProcess({ cliObj, model, prompt, cwd, logFile, timeoutMs, activeChildren }) {
+function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, timeoutMs, activeChildren }) {
   return new Promise((resolve) => {
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
-    const { bin, args } = runners.buildCommand(cliObj, model, prompt);
+    const { bin, args } = runners.buildCommand(cliObj, model, prompt, { effort });
     const logStream = fs.createWriteStream(logFile, { flags: "a" });
-    logStream.write(`\n=== ${new Date().toISOString()} · ${cliObj.id}:${model} ===\n$ ${bin} ${args.map((a) => (a.length > 80 ? a.slice(0, 77) + "..." : a)).join(" ")}\n\n`);
+    logStream.write(`\n=== ${new Date().toISOString()} · ${cliObj.id}:${model}${effort ? ` (razonamiento: ${effort})` : ""} ===\n$ ${bin} ${args.map((a) => (a.length > 80 ? a.slice(0, 77) + "..." : a)).join(" ")}\n\n`);
     const started = Date.now();
     const child = spawn(bin, args, {
       cwd,
@@ -209,6 +222,8 @@ async function runSwarm(opts = {}) {
   const testCmd = opts.testCmd || "";
   const allowUnscoped = Boolean(opts.allowUnscoped);
   const dryRun = Boolean(opts.dryRun);
+  const skipQuota = Boolean(opts.skipQuota);
+  const minQuotaPct = opts.minQuotaPct != null ? Number(opts.minQuotaPct) : null;
   const log = opts.log || ((m) => console.log(m));
 
   // 1. Verificar repositorio Git
@@ -218,7 +233,7 @@ async function runSwarm(opts = {}) {
   const br = await execGit(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot);
   const baseBranch = br.ok ? br.stdout : "main";
 
-  // 2. Verificar runners (si no hay scan previo, corre scan bruto una vez)
+  // 2. Verificar runners + cuotas reales antes de asignar tarjetas
   let rData = runners.readRunners();
   if (!rData.scannedAt) {
     log("No hay inventario de CLIs todavía; ejecutando escaneo bruto…");
@@ -227,8 +242,15 @@ async function runSwarm(opts = {}) {
   if (!rData.classified) {
     log("Los modelos detectados aún no están clasificados en alto / medio / bajo.");
     log(runners.formatSummary(rData, { raw: true }));
-    log("\nClasifica al menos un nivel con: node plan/cli.js tier alto <cli:modelo> …");
+    log("\nClasifica TODOS los CLIs con: node plan/cli.js classify '{\"alto\":[...],\"medio\":[...],\"bajo\":[...]}'");
     return { ok: false, reason: "unclassified" };
+  }
+  if (!skipQuota) {
+    rData = await runners.refreshQuotas({ force: Boolean(opts.refreshQuota) });
+  }
+  const unc = runners.unclassifiedReport(rData);
+  if (unc.missingClis.length) {
+    log(`⚠ Aviso: hay CLIs autenticados sin modelos clasificados (${unc.missingClis.join(", ")}). Usa 'node plan/cli.js classify' para aprovecharlos.`);
   }
 
   // 3. Dry-run: muestra qué ola arrancaría ahora sin tocar nada
@@ -236,7 +258,7 @@ async function runSwarm(opts = {}) {
     const { plan } = readPlan();
     const holds = activeHolds();
     const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards: [], holds, allowUnscoped });
-    log(`# Dry-run colmena · rama base: ${baseBranch} · paralelo máx: ${maxParallel}`);
+    log(`# Dry-run colmena · rama base: ${baseBranch} · paralelo máx: ${maxParallel} · cuota mín: ${minQuotaPct ?? rData.minQuotaPct}%`);
     if (holds.length) log(`Holds activos: ${holds.map((h) => `[${h.card || "GLOBAL"}] ${h.msg}`).join(" · ")}`);
     if (!ready.length) {
       log("Ninguna tarjeta lista y desbloqueada para lanzar ahora.");
@@ -246,9 +268,11 @@ async function runSwarm(opts = {}) {
     const inFlight = {};
     for (const c of ready.slice(0, maxParallel)) {
       const tier = c.tier || "medio";
-      const pick = runners.pickRunner(tier, { allowFallbackTier: true, inFlight });
+      const pick = runners.pickRunner(tier, { allowFallbackTier: false, inFlight, minQuotaPct });
       if (pick) inFlight[pick.spec] = (inFlight[pick.spec] || 0) + 1;
-      log(`  - [${c.id}] ${c.title} · tier ${tier} → ${pick ? pick.spec : "SIN RUNNER READY"} · scope: ${(c.scope || []).join(", ") || "exclusivo"}`);
+      const qStr = pick?.quota ? ` (${pick.quota.remainingPct}% cuota)` : "";
+      const efStr = c.effort ? ` · raz. ${c.effort}` : "";
+      log(`  - [${c.id}] ${c.title} · tier ${tier}${efStr} → ${pick ? pick.spec + qStr : "SIN RUNNER CON CUOTA EN TIER " + tier} · scope: ${(c.scope || []).join(", ") || "exclusivo"}`);
     }
     return { ok: true, ready };
   }
@@ -258,8 +282,10 @@ async function runSwarm(opts = {}) {
   const workers = new Map(); // cardId -> info
   const activeChildren = new Set();
   const triedByCard = new Map(); // cardId -> Set(spec)
+  const exhaustedClisByCard = new Map(); // cardId -> Set(cliId)
+  const handoffByCard = new Map(); // cardId -> { prevRunner, hadChanges }
   const failedCards = new Set();
-  const stats = { completed: 0, failed: 0, retried: 0, merges: 0 };
+  const stats = { completed: 0, failed: 0, retried: 0, handoffs: 0, merges: 0 };
   let stopping = false;
   let mergeChain = Promise.resolve();
 
@@ -439,14 +465,16 @@ async function runSwarm(opts = {}) {
     tried.add(runner.spec);
     triedByCard.set(card.id, tried);
 
+    const handoff = handoffByCard.get(card.id) || null;
     workers.set(card.id, {
       cardId: card.id,
       title: card.title,
       tier: card.tier || "medio",
+      effort: card.effort || "",
       runner: runner.spec,
       branch: `plan/${card.id}`,
       startedAt: new Date().toISOString(),
-      stage: "ejecutando",
+      stage: handoff ? "relevo" : "ejecutando",
       scope: card.scope || [],
     });
     syncState(true);
@@ -457,14 +485,14 @@ async function runSwarm(opts = {}) {
         const c = S.cards.find((x) => x.id === card.id);
         if (c) {
           c.col = "curso";
-          c.lease = { runner: runner.spec, startedAt: new Date().toISOString(), ttlMs: timeoutMs };
+          c.lease = { runner: runner.spec, ...(card.effort ? { effort: card.effort } : {}), startedAt: new Date().toISOString(), ttlMs: timeoutMs };
         }
       });
 
       const wt0 = Date.now();
-      const wt = await prepareWorktree(repoRoot, card.id);
+      const wt = await prepareWorktree(repoRoot, card.id, { reuse: Boolean(handoff?.hadChanges) });
       wtPath = wt.wtPath; branch = wt.branch;
-      logDebug({ src: "swarm", op: "worktree_create", card: card.id, runner: runner.spec, ok: true, ms: Date.now() - wt0 });
+      logDebug({ src: "swarm", op: "worktree_create", card: card.id, runner: runner.spec, ok: true, ms: Date.now() - wt0, meta: { reused: wt.reused } });
 
       const { plan } = readPlan();
       const prompt = buildWorkerPrompt({
@@ -473,12 +501,14 @@ async function runSwarm(opts = {}) {
         repoRoot,
         boardEntries: readBoard({ limit: 40 }),
         testCmd,
+        handoff,
       });
       const logFile = path.join(LOGS_DIR, `${card.id}.log`);
-      log(`→ [${card.id}] lanzada en ${runner.spec} (worktree ${branch})`);
+      log(`→ [${card.id}] ${handoff ? "relevo" : "lanzada"} en ${runner.spec}${card.effort ? ` (raz. ${card.effort})` : ""} (worktree ${branch}${wt.reused ? ", avance conservado" : ""})`);
       const res = await spawnRunnerProcess({
         cliObj: runner.cliObj,
         model: runner.model,
+        effort: card.effort || "",
         prompt,
         cwd: wtPath,
         logFile,
@@ -496,7 +526,7 @@ async function runSwarm(opts = {}) {
         ok: res.ok,
         ms: res.durationMs,
         ...(res.ok ? {} : { error: res.timedOut ? "timeout" : isQuota ? "quota" : `exit ${res.code}` }),
-        meta: { code: res.code, timedOut: res.timedOut, quota: isQuota },
+        meta: { code: res.code, timedOut: res.timedOut, quota: isQuota, ...(card.effort ? { effort: card.effort } : {}), ...(handoff ? { handoffFrom: handoff.prevRunner } : {}) },
       });
       runners.markRunResult(runner.spec, { ok: res.ok, durationMs: res.durationMs });
 
@@ -514,21 +544,49 @@ async function runSwarm(opts = {}) {
           if (c) { delete c.lease; if (c.col === "curso") c.col = "listo"; }
         });
         await cleanupWorktree(repoRoot, wtPath, branch, true);
+        handoffByCard.delete(card.id);
         log(`⏸ [${card.id}] pausada por HOLD/Por definir`);
         return;
       }
 
-      // ¿Error de cuota / rate limit? -> Circuit breaker + reintento inmediato en otro CLI
-      if (!res.ok && runners.isQuotaError(res.tail, res.code)) {
+      // ¿Se quedó sin tokens / cuota a mitad de la tarea?
+      // Conserva el avance parcial del worktree y cede la tarjeta a otro CLI del MISMO tier.
+      if (!res.ok && isQuota) {
         const cd = runners.markCooldown(runner.spec, { output: res.tail, reason: "quota" });
-        appendBoard({ kind: "quota", card: card.id, runner: runner.spec, msg: `Sin cuota; cooldown ${cd.minutes} min. Reencolando tarjeta.` });
+        const exClis = exhaustedClisByCard.get(card.id) || new Set();
+        exClis.add(runner.cli);
+        exhaustedClisByCard.set(card.id, exClis);
+
+        await execGit(["add", "-A", "--", ".", ":!plan/data"], wtPath);
+        const diff = await execGit(["diff", "--cached", "--quiet"], wtPath);
+        let hadChanges = false;
+        if (!diff.ok) {
+          const wip = await execGit(["commit", "-m", `wip(${card.id}): avance parcial antes de relevo (${runner.spec})`], wtPath);
+          hadChanges = wip.ok;
+        } else {
+          const ahead = await execGit(["rev-list", "--count", `${baseBranch}..${branch}`], repoRoot);
+          hadChanges = +ahead.stdout > 0;
+        }
+        if (hadChanges) {
+          handoffByCard.set(card.id, { prevRunner: runner.spec, hadChanges: true });
+        } else {
+          await cleanupWorktree(repoRoot, wtPath, branch, true);
+          handoffByCard.set(card.id, { prevRunner: runner.spec, hadChanges: false });
+        }
+
+        appendBoard({
+          kind: "quota",
+          card: card.id,
+          runner: runner.spec,
+          msg: `Sin cuota (cooldown ${cd.minutes} min). Cediendo al siguiente CLI del tier ${card.tier || "medio"}${hadChanges ? " conservando avance parcial" : ""}.`,
+        });
         updatePlan((S) => {
           const c = S.cards.find((x) => x.id === card.id);
           if (c) { delete c.lease; c.col = "listo"; }
         });
-        await cleanupWorktree(repoRoot, wtPath, branch, true);
         stats.retried++;
-        log(`↻ [${card.id}] ${runner.spec} sin cuota (cooldown ${cd.minutes}m); reencolando en otro CLI`);
+        stats.handoffs++;
+        log(`↻ [${card.id}] ${runner.spec} sin cuota (${cd.minutes}m); cediendo al siguiente CLI del tier ${card.tier || "medio"}${hadChanges ? " (avance conservado)" : ""}`);
         return;
       }
 
@@ -541,8 +599,8 @@ async function runSwarm(opts = {}) {
           if (c) { delete c.lease; c.col = "listo"; }
         });
         await cleanupWorktree(repoRoot, wtPath, branch, true);
-        // Si hay otro runner distinto del mismo tier, permite 1 reintento automático
-        const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried] });
+        handoffByCard.delete(card.id);
+        const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried], minQuotaPct, allowFallbackTier: false });
         if (alt && tried.size < 2) {
           stats.retried++;
           log(`↻ [${card.id}] falló en ${runner.spec} (${why}); reintentando con ${alt.spec}`);
@@ -555,6 +613,7 @@ async function runSwarm(opts = {}) {
       }
 
       // Éxito: pasa a la cola Single-Writer de integración
+      handoffByCard.delete(card.id);
       await enqueueMerge({ card, runner, wtPath, branch });
     } catch (err) {
       appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: err.message });
@@ -588,9 +647,10 @@ async function runSwarm(opts = {}) {
         if (workers.size >= maxParallel) break;
         const tier = c.tier || "medio";
         const exclude = [...(triedByCard.get(c.id) || [])];
-        const pick = runners.pickRunner(tier, { exclude, inFlight });
+        const excludeClis = [...(exhaustedClisByCard.get(c.id) || [])];
+        const pick = runners.pickRunner(tier, { exclude, excludeClis, inFlight, minQuotaPct, allowFallbackTier: false });
         if (!pick) {
-          appendBoard({ kind: "quota", card: c.id, msg: `Sin runners disponibles para tier "${tier}" (en cooldown o vacío)` });
+          appendBoard({ kind: "quota", card: c.id, msg: `Sin runners con cuota suficiente en el tier "${tier}" (en cooldown o < ${minQuotaPct ?? rData.minQuotaPct}%)` });
           continue;
         }
         inFlight[pick.spec] = (inFlight[pick.spec] || 0) + 1;
@@ -626,18 +686,22 @@ async function runCli(argv = process.argv.slice(2)) {
 
   if (has("help") || has("h")) {
     console.log(
-      "Uso: node plan/swarm.js [--plan <id>] [--max <n>] [--timeout <min>] [--test \"<cmd>\"] [--card <cN>] [--allow-unscoped] [--dry-run]"
+      "Uso: node plan/swarm.js [--plan <id>] [--max <n>] [--timeout <min>] [--min-quota <pct>] [--test \"<cmd>\"] [--card <cN>] [--allow-unscoped] [--refresh-quota] [--skip-quota] [--dry-run]"
     );
     return;
   }
 
+  const minQ = flag("min-quota");
   const res = await runSwarm({
     plan: flag("plan") || "",
     maxParallel: +(flag("max") || 3),
     timeoutMin: +(flag("timeout") || 15),
+    minQuotaPct: minQ != null ? +minQ : null,
     testCmd: flag("test") || "",
     card: flag("card") || "",
     allowUnscoped: has("allow-unscoped"),
+    refreshQuota: has("refresh-quota"),
+    skipQuota: has("skip-quota"),
     dryRun: has("dry-run"),
   });
   if (!res.ok) process.exit(1);

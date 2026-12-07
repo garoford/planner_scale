@@ -32,7 +32,7 @@ const fs = require("fs");
 const path = require("path");
 const { FILES, FILE_TYPES, MAX_FILE, fileName } = require("./files");
 const {
-  TIERS, BOARD_KINDS,
+  TIERS, EFFORTS, normEffort, BOARD_KINDS,
   withLock, getLastLockWaitMs, readPlan, writePlanAtomic,
   appendBoard, readBoard, activeHolds, hasCycle,
   logDebug, readDebug, clearDebug, summarizeDebug,
@@ -95,6 +95,7 @@ function problems(S) {
     else if (!S.plans.some((p) => p.id === c.plan)) out.push(`${c.id}: plan "${c.plan}" no existe`);
     if (!["alta", "media", "baja"].includes(c.priority)) out.push(`${c.id}: prioridad "${c.priority}" inválida`);
     if (c.tier && !TIERS.includes(c.tier)) out.push(`${c.id}: tier "${c.tier}" inválido (usa alto, medio o bajo)`);
+    if (c.effort && !EFFORTS.includes(c.effort)) out.push(`${c.id}: effort "${c.effort}" inválido (usa bajo, medio, alto o max)`);
     if (c.depends && !Array.isArray(c.depends)) out.push(`${c.id}: depends debe ser una lista de ids`);
     else for (const dep of c.depends || []) {
       if (dep === c.id) out.push(`${c.id}: no puede depender de sí misma`);
@@ -134,6 +135,7 @@ const cardLine = (S, c) => {
     areaName(S, c.area),
     phaseName(S, c.phase),
     c.tier ? "tier " + c.tier : "",
+    c.effort ? "raz. " + c.effort : "",
     c.priority !== "media" ? c.priority : "",
     (c.depends || []).length ? "dep " + c.depends.join(",") : "",
     (c.scope || []).length ? "scope " + c.scope.join(",") : "",
@@ -171,10 +173,38 @@ async function handleSwarmCommands() {
     return true;
   }
   if (cmd === "tier") {
-    const [nivel, ...specs] = args;
-    if (!nivel || !specs.length) die("uso: tier <alto|medio|bajo> <cli:modelo>… (o clear)");
-    const d = runners.setTier(nivel, specs);
+    const append = args.includes("--add");
+    const clean = args.filter((a) => a !== "--add");
+    const [nivel, ...specs] = clean;
+    if (!nivel || !specs.length) die("uso: tier <alto|medio|bajo> [--add] <cli:modelo>… (o clear)");
+    const d = runners.setTier(nivel, specs, { append });
     console.log(`✓ tier ${nivel}: ${d.tiers[nivel].join(", ") || "(vacío)"}`);
+    return true;
+  }
+  if (cmd === "classify") {
+    const file = flag("file");
+    const rawJson = file ? fs.readFileSync(file, "utf8") : args.join(" ");
+    if (!rawJson.trim()) die("uso: classify '{\"alto\":[...],\"medio\":[...],\"bajo\":[...]}' o --file ruta.json");
+    let obj;
+    try { obj = JSON.parse(rawJson); } catch { die("JSON inválido en classify"); }
+    const d = runners.setAllTiers(obj);
+    const unc = runners.unclassifiedReport(d);
+    console.log(`✓ clasificación guardada · alto:${d.tiers.alto.length} · medio:${d.tiers.medio.length} · bajo:${d.tiers.bajo.length}`);
+    if (unc.missingClis.length) console.log(`⚠ CLIs autenticados aún sin ningún modelo clasificado: ${unc.missingClis.join(", ")}`);
+    return true;
+  }
+  if (cmd === "quota") {
+    const minArg = flag("min");
+    let d = runners.readRunners();
+    if (!d.scannedAt) d = await runners.scan();
+    if (minArg != null) {
+      const n = Number(minArg);
+      if (Number.isNaN(n) || n < 0 || n > 100) die("--min debe ser un porcentaje entre 0 y 100");
+      d.minQuotaPct = n;
+      runners.writeRunners(d);
+    }
+    d = await runners.refreshQuotas({ force: true });
+    console.log(runners.formatSummary(d, { raw: args.includes("--raw") }));
     return true;
   }
   if (cmd === "cooldown") {
@@ -403,12 +433,14 @@ function writeAndWarn(S) {
       }
       case "nueva": {
         const c0 = flag("col"), a = flag("area"), fa = flag("fase"), pr = flag("prio"), no = flag("nota"), fl = flag("flujo"), pl = flag("plan");
-        const ti = flag("tier"), dp = flag("deps"), sc = flag("scope");
+        const ti = flag("tier"), ef = flag("effort"), dp = flag("deps"), sc = flag("scope");
         const title = args[0] || die('falta título: nueva "título" --col <columna>');
         if (!c0) die("--col es obligatorio. «listo» = ya decidido · «definir» = espera decisión del usuario (con --nota \"Falta decidir: …\") · «ideas» = sin compromiso.");
         if (col(S, c0).id === "definir" && !/^Falta decidir:/.test(no || "")) die('En «definir» la nota debe empezar por «Falta decidir: …». Si ya está decidido, usa --col listo.');
         if (a && !S.areas.find((x) => x.id === a)) die(`área "${a}" no existe`);
         if (ti && !TIERS.includes(ti)) die(`tier "${ti}" inválido (usa: alto, medio, bajo)`);
+        const effNorm = ef ? normEffort(ef) : "";
+        if (ef && !effNorm) die(`effort "${ef}" inválido (usa: bajo, medio, alto, max)`);
         const deps = dp ? parseList(dp) : [];
         for (const d of deps) if (!S.cards.some((x) => x.id === d)) die(`dependencia "${d}" no existe`);
         const scope = sc ? parseList(sc) : [];
@@ -424,6 +456,7 @@ function writeAndWarn(S) {
           notes: no || "",
           checklist: [],
           ...(ti ? { tier: ti } : {}),
+          ...(effNorm ? { effort: effNorm } : {}),
           ...(deps.length ? { depends: deps } : {}),
           ...(scope.length ? { scope } : {}),
         };
@@ -480,6 +513,13 @@ function writeAndWarn(S) {
           writeAndWarn(S); console.log(`✓ ${x.id}.tier = ${x.tier || "(vacío)"}`);
           break;
         }
+        if (kind === "card" && k === "effort") {
+          const eff = v ? normEffort(v) : "";
+          if (v && !eff) die(`effort "${v}" inválido (usa: bajo, medio, alto, max o "")`);
+          if (eff) x.effort = eff; else delete x.effort;
+          writeAndWarn(S); console.log(`✓ ${x.id}.effort = ${x.effort || "(automático)"}`);
+          break;
+        }
         if (kind === "card" && (k === "depends" || k === "deps")) {
           const list = parseList(v);
           for (const d of list) if (!S.cards.some((c) => c.id === d)) die(`dependencia "${d}" no existe`);
@@ -511,7 +551,7 @@ function writeAndWarn(S) {
         console.error("✗ Problemas:\n  - " + p.join("\n  - ")); process.exit(1);
       }
       default:
-        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, runners, tier, cooldown, ready, board, post, hold, unhold, swarm, debug`);
+        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, runners, tier, classify, quota, cooldown, ready, board, post, hold, unhold, swarm, debug`);
     }
   });
   recordCli(true, "", createdCardId ? { card: createdCardId } : {});

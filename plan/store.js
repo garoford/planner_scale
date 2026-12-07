@@ -17,6 +17,13 @@ const WORKTREES_DIR = path.join(DATA_DIR, ".worktrees");
 
 const BOARD_KINDS = new Set(["info", "contract", "discovery", "hold", "unhold", "merge", "quota", "error"]);
 const TIERS = ["alto", "medio", "bajo"];
+const EFFORTS = ["bajo", "medio", "alto", "max"];
+const EFFORT_ALIAS = { low: "bajo", bajo: "bajo", medium: "medio", med: "medio", medio: "medio", high: "alto", alto: "alto", xhigh: "max", max: "max", maximo: "max", máximo: "max" };
+const normEffort = (v) => {
+  const s = String(v || "").trim().toLowerCase();
+  if (!s) return "";
+  return EFFORT_ALIAS[s] || null;
+};
 
 const sleepBuf = new Int32Array(new SharedArrayBuffer(4));
 const sleepSync = (ms) => Atomics.wait(sleepBuf, 0, 0, Math.max(1, ms));
@@ -366,7 +373,7 @@ function hasCycle(cards) {
 
 module.exports = {
   DATA_DIR, PLAN_FILE, LOCK_FILE, BOARD_FILE, DEBUG_FILE, SWARM_FILE, LOGS_DIR, WORKTREES_DIR,
-  BOARD_KINDS, TIERS,
+  BOARD_KINDS, TIERS, EFFORTS, normEffort,
   withLock, getLastLockWaitMs, readPlanRaw, readPlan, writePlanAtomic, updatePlan,
   appendBoard, readBoard, activeHolds,
   logDebug, readDebug, clearDebug, summarizeDebug,

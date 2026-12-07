@@ -106,9 +106,19 @@ function readLogRange(file, offset = 0) {
 }
 
 function swarmPayload() {
+  const r = runners.readRunners();
   const dbg = readDebug({ limit: 0 });
+  const quotaBySpec = {};
+  for (const t of ["alto", "medio", "bajo"]) {
+    for (const spec of r.tiers?.[t] || []) {
+      const q = runners.quotaForSpec(r, spec);
+      if (q) quotaBySpec[spec] = q;
+    }
+  }
   return {
-    runners: runners.readRunners(),
+    runners: r,
+    quotaBySpec,
+    unclassified: runners.unclassifiedReport(r),
     board: readBoard({ limit: 80 }),
     holds: activeHolds(),
     state: readSwarmState(),
@@ -190,6 +200,16 @@ http
         return send(res, 200, JSON.stringify(swarmPayload()), "application/json");
       } catch (err) {
         return send(res, 500, err.message || "No se pudo escanear");
+      }
+    }
+
+    if (url === "/api/swarm/quota" && req.method === "POST") {
+      try {
+        await runners.refreshQuotas({ force: true });
+        broadcastSwarm();
+        return send(res, 200, JSON.stringify(swarmPayload()), "application/json");
+      } catch (err) {
+        return send(res, 500, err.message || "No se pudieron consultar las cuotas");
       }
     }
 

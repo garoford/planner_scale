@@ -10,10 +10,12 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execFile } = require("child_process");
-const { DATA_DIR, TIERS, logDebug } = require("./store");
+const { DATA_DIR, TIERS, EFFORTS, normEffort, logDebug } = require("./store");
 
 const RUNNERS_FILE = process.env.PLANNER_RUNNERS || path.join(DATA_DIR, "runners.json");
 const HOME = os.homedir();
+const DEFAULT_MIN_QUOTA_PCT = 15;
+const EFFORT_TO_EN = { bajo: "low", medio: "medium", alto: "high", max: "max" };
 
 function execAsync(bin, args, timeoutMs = 4500) {
   return new Promise((resolve) => {
@@ -253,7 +255,10 @@ async function probeGrokBuild() {
     }
   }
   if (!chosen) return null;
-  const list = await execAsync(chosen.bin, ["models"], 4500);
+  const [list, usage] = await Promise.all([
+    execAsync(chosen.bin, ["models"], 8000),
+    execAsync(chosen.bin, ["usage", "--json"], 10000),
+  ]);
   const out = list.out;
   const loggedIn = /logged in/i.test(out);
   const auth = Boolean(loggedIn || process.env.XAI_API_KEY || exists(HOME, ".grok", "agent_id"));
@@ -267,6 +272,7 @@ async function probeGrokBuild() {
   }
   if (defaultModel) models.unshift(defaultModel);
   if (!models.length) models.push("default");
+  const quota = parseGrokUsage(usage.stdout);
   return {
     id: "grok",
     name: "Grok Build",
@@ -275,9 +281,45 @@ async function probeGrokBuild() {
     version: versionLine,
     auth,
     ...(defaultModel ? { defaultModel } : {}),
+    ...(quota.length ? { quota } : {}),
     models: uniq(models),
     modelSource: list.ok ? "cli" : "fallback",
   };
+}
+
+function parseGrokUsage(stdout) {
+  try {
+    const j = JSON.parse(String(stdout || "").trim());
+    if (!j || typeof j.usedPercent !== "number") return [];
+    const remainingPct = Math.max(0, Math.round((100 - j.usedPercent) * 10) / 10);
+    const payg = j.payAsYouGo?.mode === "enabled";
+    return [{
+      group: j.plan ? `Plan ${j.plan}` : "Plan",
+      window: j.period || "mensual",
+      remainingPct,
+      usedPct: Math.round(j.usedPercent * 10) / 10,
+      resetAt: j.resetsAt || "",
+      payAsYouGo: payg,
+    }];
+  } catch {
+    return [];
+  }
+}
+
+function parseAgyUsage(out) {
+  const quota = [];
+  for (const raw of stripAnsi(out).split(/\r?\n/)) {
+    const m = raw.trim().match(/^(.+?)\s+(Weekly|Five Hour)\s+Limit Remaining\s+(\d+%)\s+(.+)$/i);
+    if (m) {
+      quota.push({
+        group: m[1].trim(),
+        window: m[2].toLowerCase() === "weekly" ? "semanal" : "5h",
+        remainingPct: parseInt(m[3], 10),
+        resetAt: m[4].trim(),
+      });
+    }
+  }
+  return quota;
 }
 
 function stripAnsi(s) {
@@ -289,8 +331,8 @@ async function probeAgy() {
   if (!binPath) return null;
   const [ver, list, usage] = await Promise.all([
     execAsync("agy", ["--version"], 3000),
-    execAsync("agy", ["models"], 5000),
-    execAsync("agy", ["usage"], 5000),
+    execAsync("agy", ["models"], 8000),
+    execAsync("agy", ["usage"], 10000),
   ]);
   const models = [];
   const meta = {};
@@ -303,20 +345,7 @@ async function probeAgy() {
       }
     }
   }
-  const quota = [];
-  if (usage.ok) {
-    for (const raw of stripAnsi(usage.out).split(/\r?\n/)) {
-      const m = raw.trim().match(/^(.+?)\s+(Weekly|Five Hour)\s+Limit Remaining\s+(\d+%)\s+(.+)$/i);
-      if (m) {
-        quota.push({
-          group: m[1].trim(),
-          window: m[2].toLowerCase() === "weekly" ? "semanal" : "5h",
-          remainingPct: parseInt(m[3], 10),
-          resetAt: m[4].trim(),
-        });
-      }
-    }
-  }
+  const quota = usage.ok ? parseAgyUsage(usage.out) : [];
   const auth = Boolean(models.length || quota.length || exists(HOME, ".gemini", "antigravity-cli"));
   if (!models.length) models.push("default");
   return {
@@ -339,6 +368,8 @@ function defaultData() {
   return {
     version: 1,
     scannedAt: null,
+    quotaCheckedAt: null,
+    minQuotaPct: DEFAULT_MIN_QUOTA_PCT,
     classified: false,
     clis: [],
     tiers: { alto: [], medio: [], bajo: [] },
@@ -353,6 +384,7 @@ function readRunners() {
     d.tiers ||= { alto: [], medio: [], bajo: [] };
     for (const t of TIERS) d.tiers[t] = Array.isArray(d.tiers[t]) ? d.tiers[t] : [];
     d.state ||= {};
+    if (typeof d.minQuotaPct !== "number") d.minQuotaPct = DEFAULT_MIN_QUOTA_PCT;
     d.classified = Boolean(TIERS.some((t) => d.tiers[t].length > 0));
     expireCooldowns(d);
     return d;
@@ -409,6 +441,8 @@ async function scan() {
   const next = {
     version: 1,
     scannedAt: new Date().toISOString(),
+    quotaCheckedAt: new Date().toISOString(),
+    minQuotaPct: prev.minQuotaPct ?? DEFAULT_MIN_QUOTA_PCT,
     scanMs: Date.now() - t0,
     classified: prev.classified,
     clis: found,
@@ -417,6 +451,73 @@ async function scan() {
   };
   logDebug({ src: "scan", op: "scan_total", ok: true, ms: next.scanMs, meta: { clis: found.length, models: found.reduce((n, c) => n + c.models.length, 0) } });
   return writeRunners(next);
+}
+
+// Consulta rápida de cuotas/usage/spending en los CLIs instalados antes de asignar tareas.
+// Cachea por defecto 5 minutos para no perder tiempo en cada ola.
+async function refreshQuotas({ force = false, maxAgeMs = 5 * 60 * 1000 } = {}) {
+  const d = readRunners();
+  if (!d.clis.length) return d;
+  if (!force && d.quotaCheckedAt && Date.now() - Date.parse(d.quotaCheckedAt) < maxAgeMs) return d;
+  const t0 = Date.now();
+  await Promise.all(d.clis.map(async (c) => {
+    const s = Date.now();
+    if (c.id === "agy") {
+      const res = await execAsync(c.bin || "agy", ["usage"], 10000);
+      if (res.ok) {
+        const q = parseAgyUsage(res.out);
+        if (q.length) c.quota = q;
+      }
+      logDebug({ src: "quota", op: "check_agy", ok: res.ok, ms: Date.now() - s, meta: { windows: (c.quota || []).length } });
+    } else if (c.id === "grok") {
+      const res = await execAsync(c.bin || "agent", ["usage", "--json"], 10000);
+      if (res.ok) {
+        const q = parseGrokUsage(res.stdout);
+        if (q.length) c.quota = q;
+      }
+      logDebug({ src: "quota", op: "check_grok", ok: res.ok, ms: Date.now() - s, meta: { windows: (c.quota || []).length } });
+    }
+  }));
+  d.quotaCheckedAt = new Date().toISOString();
+  logDebug({ src: "quota", op: "check_total", ok: true, ms: Date.now() - t0 });
+  return writeRunners(d);
+}
+
+// Calcula la cuota restante aplicable a un spec concreto (<cli>:<modelo>).
+function quotaForSpec(d, spec) {
+  const { cli, model } = parseSpec(spec);
+  const c = (d.clis || []).find((x) => x.id === cli);
+  if (!c || !Array.isArray(c.quota) || !c.quota.length) return null;
+  let relevant = c.quota;
+  if (cli === "agy") {
+    const isGem = /gemini/i.test(model);
+    const isClaudeGpt = /claude|gpt/i.test(model);
+    const filtered = c.quota.filter((q) => (isGem ? /gemini/i.test(q.group) : isClaudeGpt ? /claude|gpt/i.test(q.group) : true));
+    if (filtered.length) relevant = filtered;
+  }
+  // Si el plan tiene pay-as-you-go habilitado, no bloquea por cuota mensual
+  const blocking = relevant.filter((q) => !q.payAsYouGo && typeof q.remainingPct === "number");
+  if (!blocking.length) return { remainingPct: 100, payAsYouGo: true, windows: relevant };
+  const min = blocking.reduce((a, b) => (b.remainingPct < a.remainingPct ? b : a));
+  return { remainingPct: min.remainingPct, window: min.window, group: min.group, resetAt: min.resetAt || "", windows: relevant };
+}
+
+// Informe de cobertura: qué CLIs autenticados y cuántos modelos faltan por clasificar.
+function unclassifiedReport(d) {
+  const assigned = new Set(TIERS.flatMap((t) => d.tiers[t] || []).map((s) => parseSpec(s).spec));
+  const missingClis = [];
+  const missingModels = [];
+  for (const c of d.clis || []) {
+    if (c.auth === false) continue;
+    let cliCount = 0;
+    for (const m of c.models || []) {
+      const spec = `${c.id}:${m}`;
+      if (assigned.has(spec)) cliCount++;
+      else missingModels.push(spec);
+    }
+    if (cliCount === 0 && (c.models || []).length > 0) missingClis.push(c.id);
+  }
+  return { assignedCount: assigned.size, missingClis, missingModelsCount: missingModels.length, missingModels };
 }
 
 /* ---------- Clasificación (la hace la IA en su primera orquestación o el usuario) ---------- */
@@ -444,10 +545,15 @@ function normalizeSpecList(d, specs) {
   return out;
 }
 
-function setTier(tier, specs) {
+function setTier(tier, specs, { append = false } = {}) {
   if (!TIERS.includes(tier)) throw new Error(`Nivel "${tier}" inválido (usa: alto, medio, bajo)`);
   const d = readRunners();
-  d.tiers[tier] = specs.length === 1 && specs[0] === "clear" ? [] : normalizeSpecList(d, specs);
+  if (specs.length === 1 && specs[0] === "clear") {
+    d.tiers[tier] = [];
+  } else {
+    const next = normalizeSpecList(d, specs);
+    d.tiers[tier] = append ? uniq([...(d.tiers[tier] || []), ...next]) : next;
+  }
   return writeRunners(d);
 }
 
@@ -526,17 +632,19 @@ function markRunResult(spec, { ok, durationMs }) {
   return writeRunners(d);
 }
 
-function pickRunner(tier, { exclude = [], allowFallbackTier = false, inFlight = {} } = {}) {
+function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = false, inFlight = {}, minQuotaPct = null } = {}) {
   const d = readRunners();
   if (expireCooldowns(d)) writeRunners(d);
   const cliMap = new Map(d.clis.map((c) => [c.id, c]));
   const excluded = new Set(exclude.map((s) => parseSpec(s).spec));
+  const exclClis = new Set(excludeClis.filter(Boolean));
+  const threshold = minQuotaPct != null ? Number(minQuotaPct) : (d.minQuotaPct ?? DEFAULT_MIN_QUOTA_PCT);
   const order = allowFallbackTier
     ? (tier === "bajo" ? ["bajo", "medio", "alto"] : tier === "medio" ? ["medio", "alto"] : ["alto"])
     : [tier];
 
   for (const t of order) {
-    const candidates = (d.tiers[t] || [])
+    const base = (d.tiers[t] || [])
       .map((raw) => parseSpec(raw))
       .filter((p) => {
         if (excluded.has(p.spec)) return false;
@@ -544,34 +652,57 @@ function pickRunner(tier, { exclude = [], allowFallbackTier = false, inFlight = 
         if (!cli || cli.auth === false) return false;
         const st = d.state[p.spec];
         if (st && st.status === "cooldown" && st.cooldownUntil && Date.parse(st.cooldownUntil) > Date.now()) return false;
+        const q = quotaForSpec(d, p.spec);
+        if (q && !q.payAsYouGo && q.remainingPct < threshold) return false;
         return true;
-      })
-      .sort((a, b) => {
-        const ia = inFlight[a.spec] || 0, ib = inFlight[b.spec] || 0;
-        if (ia !== ib) return ia - ib;
-        const sa = d.state[a.spec] || { runs: 0, lastUsed: "" };
-        const sb = d.state[b.spec] || { runs: 0, lastUsed: "" };
-        if ((sa.runs || 0) !== (sb.runs || 0)) return (sa.runs || 0) - (sb.runs || 0);
-        return String(sa.lastUsed || "").localeCompare(String(sb.lastUsed || ""));
       });
+    // Si algún CLI se quedó sin cuota en esta tarjeta, prioriza OTRO CLI del mismo tier
+    const preferOtherCli = exclClis.size ? base.filter((p) => !exclClis.has(p.cli)) : base;
+    const pool = preferOtherCli.length ? preferOtherCli : base;
+    const candidates = pool.sort((a, b) => {
+      // 1. Reparte entre CLIs menos cargados en este instante
+      const ia = inFlight[a.spec] || 0, ib = inFlight[b.spec] || 0;
+      if (ia !== ib) return ia - ib;
+      const ca = Object.entries(inFlight).filter(([k]) => k.startsWith(a.cli + ":")).reduce((s, [, v]) => s + v, 0);
+      const cb = Object.entries(inFlight).filter(([k]) => k.startsWith(b.cli + ":")).reduce((s, [, v]) => s + v, 0);
+      if (ca !== cb) return ca - cb;
+      // 2. Prioriza runners con más cuota conocida cuando hay diferencia clara (>20%)
+      const qa = quotaForSpec(d, a.spec)?.remainingPct;
+      const qb = quotaForSpec(d, b.spec)?.remainingPct;
+      if (typeof qa === "number" && typeof qb === "number" && Math.abs(qa - qb) >= 20) return qb - qa;
+      // 3. Menos ejecuciones acumuladas y menos reciente
+      const sa = d.state[a.spec] || { runs: 0, lastUsed: "" };
+      const sb = d.state[b.spec] || { runs: 0, lastUsed: "" };
+      if ((sa.runs || 0) !== (sb.runs || 0)) return (sa.runs || 0) - (sb.runs || 0);
+      return String(sa.lastUsed || "").localeCompare(String(sb.lastUsed || ""));
+    });
     if (candidates.length) {
       const pick = candidates[0];
-      return { ...pick, tier: t, cliObj: cliMap.get(pick.cli) };
+      const q = quotaForSpec(d, pick.spec);
+      return { ...pick, tier: t, cliObj: cliMap.get(pick.cli), quota: q };
     }
   }
   return null;
 }
 
-/* ---------- Adaptador headless por CLI ---------- */
+/* ---------- Adaptador headless por CLI (con nivel de razonamiento configurable) ---------- */
 
-function buildCommand(cliObj, model, prompt) {
+function buildCommand(cliObj, model, prompt, { effort = "" } = {}) {
   const m = model && model !== "default" ? model : "";
   const bin = cliObj.bin || cliObj.id;
+  const effNorm = normEffort(effort);
+  const effEn = effNorm ? EFFORT_TO_EN[effNorm] : "";
   switch (cliObj.id) {
     case "claude":
       return {
         bin,
-        args: ["-p", prompt, ...(m ? ["--model", m] : []), "--permission-mode", "bypassPermissions", "--no-session-persistence"],
+        args: [
+          "-p", prompt,
+          ...(m ? ["--model", m] : []),
+          ...(effEn ? ["--effort", effEn] : []),
+          "--permission-mode", "bypassPermissions",
+          "--no-session-persistence",
+        ],
       };
     case "gemini":
       return {
@@ -581,7 +712,12 @@ function buildCommand(cliObj, model, prompt) {
     case "codex":
       return {
         bin,
-        args: ["exec", "--full-auto", "--ephemeral", ...(m ? ["-m", m] : []), prompt],
+        args: [
+          "exec", "--full-auto", "--ephemeral",
+          ...(m ? ["-m", m] : []),
+          ...(effEn ? ["-c", `model_reasoning_effort="${effEn === "max" ? "high" : effEn}"`] : []),
+          prompt,
+        ],
       };
     case "opencode":
       return {
@@ -591,24 +727,40 @@ function buildCommand(cliObj, model, prompt) {
     case "pi":
       return {
         bin,
-        args: ["-p", "--no-session", ...(m ? ["--model", m] : []), prompt],
+        args: [
+          "-p", "--no-session",
+          ...(m ? ["--model", m] : []),
+          ...(effEn ? ["--thinking", effEn] : []),
+          prompt,
+        ],
       };
     case "grok":
       return {
         bin,
-        args: ["-p", prompt, ...(m ? ["-m", m] : []), "--always-approve", "--no-memory", "--no-subagents"],
+        args: [
+          "-p", prompt,
+          ...(m ? ["-m", m] : []),
+          ...(effEn ? ["--effort", effEn] : []),
+          "--always-approve", "--no-memory", "--no-subagents",
+        ],
       };
     case "agy":
       return {
         bin,
-        args: ["-p", prompt, ...(m ? ["--model", m] : []), "--dangerously-skip-permissions"],
+        args: [
+          "-p", prompt,
+          ...(m ? ["--model", m] : []),
+          ...(effEn ? ["--effort", effEn] : []),
+          "--dangerously-skip-permissions",
+        ],
       };
     default:
-      // Soporte para runners custom (p. ej. pruebas o CLIs añadidos a mano en runners.json)
       if (Array.isArray(cliObj.argsTemplate)) {
         return {
           bin,
-          args: cliObj.argsTemplate.map((a) => a.replace(/\{prompt\}/g, prompt).replace(/\{model\}/g, m)),
+          args: cliObj.argsTemplate
+            .map((a) => a.replace(/\{prompt\}/g, prompt).replace(/\{model\}/g, m).replace(/\{effort\}/g, effEn))
+            .filter((a) => a !== ""),
         };
       }
       return { bin, args: ["-p", prompt] };
@@ -623,14 +775,21 @@ function formatSummary(d, { raw = false } = {}) {
     return "Sin CLIs detectados. Ejecuta: node plan/cli.js scan";
   }
   const totalModels = d.clis.reduce((n, c) => n + (c.models || []).length, 0);
-  lines.push(`# Runners · escaneado ${(d.scannedAt || "nunca").slice(0, 16).replace("T", " ")} · ${d.clis.length} CLIs, ${totalModels} modelos`);
+  const unc = unclassifiedReport(d);
+  const threshold = d.minQuotaPct ?? DEFAULT_MIN_QUOTA_PCT;
+  lines.push(`# Runners · escaneado ${(d.scannedAt || "nunca").slice(0, 16).replace("T", " ")} · cuotas ${(d.quotaCheckedAt || "nunca").slice(11, 16) || "nunca"} · ${d.clis.length} CLIs, ${totalModels} modelos · cuota mín ${threshold}%`);
+
+  if (unc.missingClis.length || (!d.classified && totalModels > 0)) {
+    lines.push(`\n⚠ Cobertura incompleta: ${unc.missingModelsCount} modelos sin clasificar${unc.missingClis.length ? ` (CLIs autenticados sin ningún modelo clasificado: ${unc.missingClis.join(", ")})` : ""}.`);
+    lines.push(`  Clasifica TODOS los modelos de TODOS los CLIs en una sola llamada: node plan/cli.js classify '{"alto":[...],"medio":[...],"bajo":[...]}'`);
+  }
 
   if (!d.classified || raw) {
-    lines.push(d.classified ? "\n## Inventario bruto (CLIs y modelos)" : "\n## Sin clasificar todavía (clasifica en alto / medio / bajo con: node plan/cli.js tier <nivel> <cli:modelo>…)");
+    lines.push(d.classified ? "\n## Inventario bruto (CLIs y modelos)" : "\n## Inventario bruto (sin clasificar)");
     for (const c of d.clis) {
       lines.push(`- ${c.id} (${c.name} · bin: ${c.bin} · ${c.auth ? "auth ok" : "sin auth"} · ${c.version || ""})`);
       if (c.quota?.length) {
-        lines.push(`  cuota: ${c.quota.map((q) => `${q.group} (${q.window}) ${q.remainingPct}%`).join(" · ")}`);
+        lines.push(`  cuota: ${c.quota.map((q) => `${q.group} (${q.window}) ${q.remainingPct}%${q.payAsYouGo ? " +PAYG" : ""}`).join(" · ")}`);
       }
       lines.push(`  modelos (${c.models.length}): ${c.models.join(", ")}`);
     }
@@ -641,11 +800,16 @@ function formatSummary(d, { raw = false } = {}) {
     for (const t of TIERS) {
       const items = (d.tiers[t] || []).map((spec) => {
         const st = d.state[spec];
+        const q = quotaForSpec(d, spec);
+        const qTag = q ? ` · ${q.remainingPct}%` : "";
         if (st && st.status === "cooldown" && st.cooldownUntil) {
           const until = st.cooldownUntil.slice(11, 16) + " UTC";
           return `${spec} (cooldown hasta ${until})`;
         }
-        return `${spec} (ready${st && st.runs ? ` · ${st.runs}` : ""})`;
+        if (q && !q.payAsYouGo && q.remainingPct < threshold) {
+          return `${spec} (cuota baja ${q.remainingPct}% < ${threshold}%, omitido)`;
+        }
+        return `${spec} (ready${qTag}${st && st.runs ? ` · ${st.runs} usos` : ""})`;
       });
       lines.push(`- ${t.padEnd(5)}: ${items.length ? items.join(" · ") : "(vacío)"}`);
     }
@@ -701,8 +865,9 @@ if (require.main === module) {
 }
 
 module.exports = {
-  RUNNERS_FILE,
-  scan, readRunners, writeRunners,
+  RUNNERS_FILE, DEFAULT_MIN_QUOTA_PCT,
+  scan, refreshQuotas, quotaForSpec, unclassifiedReport,
+  readRunners, writeRunners,
   parseSpec, setTier, setAllTiers,
   isQuotaError, parseCooldownMs, markCooldown, markReady, markRunResult, pickRunner,
   buildCommand, formatSummary,

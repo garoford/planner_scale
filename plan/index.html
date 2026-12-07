@@ -892,6 +892,9 @@ dialog.viewer::backdrop { background: oklch(0.12 0.01 270 / 0.88); }
       <div class="field"><label for="p-tier">Nivel de modelo</label>
         <select id="p-tier"><option value="">Sin asignar</option><option value="alto">Alto</option><option value="medio">Medio</option><option value="bajo">Bajo</option></select>
       </div>
+      <div class="field"><label for="p-effort">Razonamiento</label>
+        <select id="p-effort"><option value="">Automático</option><option value="bajo">Bajo</option><option value="medio">Medio</option><option value="alto">Alto</option><option value="max">Máximo</option></select>
+      </div>
       <div class="field"><label for="p-deps">Depende de</label>
         <input class="inp" id="p-deps" placeholder="Ej.: c1, c2…" autocomplete="off" spellcheck="false">
       </div>
@@ -1011,7 +1014,7 @@ const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "
 const fmtTime = (iso) => { try { return TIME_FMT.format(new Date(iso)); } catch { return ""; } };
 
 let fsel = null, editing = false;
-let S = null, SW = null, swLoading = false, swError = "", swScanning = false, swPlan = "", swMax = 3, swTest = "", swAllowUnscoped = false, dbgFilter = "all";
+let S = null, SW = null, swLoading = false, swError = "", swScanning = false, swQuoting = false, swPlan = "", swMax = 3, swTest = "", swAllowUnscoped = false, dbgFilter = "all";
 const fmtMs = (ms) => (ms >= 60000 ? (ms / 60000).toFixed(1) + "m" : ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms || 0) + "ms");
 let view = "board", sel = null, dsel = null, filter = new Set(), query = "", dragId = null, composing = null;
 
@@ -1355,6 +1358,7 @@ function cardHTML(c) {
       ${showPlan ? `<span class="plan-tag" title="Plan">${I.layers}${esc(plan(c.plan).name)}</span>` : ""}
       ${where}
       ${c.tier ? `<span class="tier-tag" data-t="${esc(c.tier)}" title="Nivel de modelo">${c.tier === "alto" ? "Alto" : c.tier === "medio" ? "Medio" : "Bajo"}</span>` : ""}
+      ${c.effort ? `<span title="Nivel de razonamiento">Raz. ${c.effort === "max" ? "máx" : esc(c.effort)}</span>` : ""}
       ${(c.depends || []).length ? `<span title="Depende de ${esc(c.depends.join(", "))}">Dep. ${esc(c.depends.join(","))}</span>` : ""}
       ${c.lease?.runner ? `<span class="lease-tag" title="Ejecutando en ${esc(c.lease.runner)}">${esc(c.lease.runner)}</span>` : ""}
       ${n ? `<span class="${done === n ? "full" : ""}">${I.check}${done}/${n}</span>` : ""}
@@ -1474,6 +1478,7 @@ function openCard(id) {
   $("#p-title").value = c.title; $("#p-col").value = c.col; $("#p-area").value = c.area || ""; $("#p-phase").value = c.phase || "";
   $("#p-prio").value = c.priority; $("#p-notes").value = c.notes;
   $("#p-tier").value = c.tier || "";
+  $("#p-effort").value = c.effort || "";
   $("#p-deps").value = (c.depends || []).join(", ");
   $("#p-scope").value = (c.scope || []).join(", ");
   $("#p-plan-f").hidden = S.plans.length < 2;
@@ -1611,6 +1616,7 @@ $("#p-phase").addEventListener("change", (e) => upd((c) => (c.phase = e.target.v
 $("#p-area").addEventListener("change", (e) => upd((c) => (c.area = e.target.value)));
 $("#p-prio").addEventListener("change", (e) => upd((c) => (c.priority = e.target.value)));
 $("#p-tier").addEventListener("change", (e) => upd((c) => { if (e.target.value) c.tier = e.target.value; else delete c.tier; }));
+$("#p-effort").addEventListener("change", (e) => upd((c) => { if (e.target.value) c.effort = e.target.value; else delete c.effort; }));
 $("#p-deps").addEventListener("change", (e) => upd((c) => {
   const list = e.target.value.split(",").map((s) => s.trim()).filter((id) => id && id !== c.id && S.cards.some((x) => x.id === id));
   if (list.length) c.depends = [...new Set(list)]; else delete c.depends;
@@ -2226,6 +2232,7 @@ function cardMenu(c) {
       act: async () => { if (await setCol(c, col.id)) { save(); render(); if (sel === c.id) openCard(c.id); } } })) },
     { label: "Prioridad", icon: MI.prio, sub: [["alta", "Alta"], ["media", "Media"], ["baja", "Baja"]].map(([v, l]) => ({ label: l, checked: c.priority === v, act: () => setCard(c, (x) => (x.priority = v)) })) },
     { label: "Nivel de modelo", icon: MI.prio, sub: [["", "Sin asignar"], ["alto", "Alto"], ["medio", "Medio"], ["bajo", "Bajo"]].map(([v, l]) => ({ label: l, checked: (c.tier || "") === v, act: () => setCard(c, (x) => { if (v) x.tier = v; else delete x.tier; }) })) },
+    { label: "Razonamiento", icon: MI.prio, sub: [["", "Automático"], ["bajo", "Bajo"], ["medio", "Medio"], ["alto", "Alto"], ["max", "Máximo"]].map(([v, l]) => ({ label: l, checked: (c.effort || "") === v, act: () => setCard(c, (x) => { if (v) x.effort = v; else delete x.effort; }) })) },
     S.phases.length && { label: "Fase", icon: MI.flag, sub: [{ id: "", name: "Sin fase" }, ...S.phases].map((f) => ({ label: f.name, checked: (c.phase || "") === f.id, act: () => setCard(c, (x) => (x.phase = f.id)) })) },
     S.plans.length > 1 && { label: "Plan", icon: MI.plan, sub: S.plans.map((p) => ({ label: p.name, checked: c.plan === p.id, act: () => setCard(c, (x) => (x.plan = p.id)) })) },
     "-",
@@ -2334,6 +2341,7 @@ function swarmHTML() {
       <input class="inp" id="sw-test" value="${esc(swTest)}" placeholder="Ej.: npm test…" autocomplete="off" spellcheck="false">
     </div>
     <div class="swarm-actions">
+      <button class="btn" id="sw-quota" type="button" ${swQuoting ? "disabled" : ""}>${swQuoting ? "Revisando cuotas…" : "Revisar cuotas"}</button>
       <button class="btn" id="sw-scan" type="button" ${swScanning ? "disabled" : ""}>${swScanning ? "Escaneando…" : "Escanear CLIs"}</button>
       ${st.running
         ? `<button class="btn danger" id="sw-stop" type="button">Detener colmena</button>`
@@ -2347,16 +2355,23 @@ function swarmHTML() {
     <button class="btn sm" type="button" data-unhold="${esc(h.card || "")}">Liberar hold</button>
   </div>`).join("")}</div>` : "";
 
+  const minQ = r.minQuotaPct ?? 15;
+  const qMap = SW?.quotaBySpec || {};
+  const unc = SW?.unclassified || { missingClis: [], missingModelsCount: 0 };
   const tiersHTML = ["alto", "medio", "bajo"].map((t) => {
     const specs = r.tiers?.[t] || [];
     const lbl = t === "alto" ? "Alto (arquitectura y contratos)" : t === "medio" ? "Medio (módulos y pantallas)" : "Bajo (tareas mecánicas)";
     const rows = specs.map((spec) => {
       const info = r.state?.[spec] || {};
+      const q = qMap[spec];
+      const lowQ = q && !q.payAsYouGo && q.remainingPct < minQ;
       const cd = info.status === "cooldown" && info.cooldownUntil && Date.parse(info.cooldownUntil) > Date.now();
-      const statusText = cd ? `Sin cuota hasta ${fmtTime(info.cooldownUntil)}` : `Listo${info.runs ? " · " + info.runs + " usos" : ""}`;
+      const statusText = cd ? `Sin cuota hasta ${fmtTime(info.cooldownUntil)}`
+        : lowQ ? `Cuota baja (${q.remainingPct}% < ${minQ}%)`
+        : `Listo${q ? " · " + q.remainingPct + "%" : ""}${info.runs ? " · " + info.runs + " usos" : ""}`;
       return `<div class="runner-row">
         <span class="runner-spec" translate="no">${esc(spec)}</span>
-        <span class="runner-st ${cd ? "is-cd" : "is-ok"}">${esc(statusText)}</span>
+        <span class="runner-st ${cd || lowQ ? "is-cd" : "is-ok"}">${esc(statusText)}</span>
         ${cd ? `<button class="btn sm" type="button" data-ready="${esc(spec)}">Reactivar</button>` : ""}
         <button class="btn ghost icon sm" type="button" data-rm-tier="${esc(t)}" data-spec="${esc(spec)}" title="Quitar de ${t}" aria-label="Quitar ${esc(spec)} de ${t}">${I.x}</button>
       </div>`;
@@ -2406,6 +2421,7 @@ function swarmHTML() {
           </div>
           <div class="worker-meta">
             <span translate="no">${esc(w.runner)}</span>
+            ${w.effort ? `<span>raz. ${esc(w.effort)}</span>` : ""}
             <span>${esc(w.stage || "ejecutando")}</span>
             <span translate="no">${esc(w.branch || "")}</span>
             ${w.startedAt ? `<span>desde ${fmtTime(w.startedAt)}</span>` : ""}
@@ -2420,9 +2436,10 @@ function swarmHTML() {
   const runnersSec = `<section class="swarm-sec" aria-label="CLIs y niveles">
     <div class="swarm-head">
       <h2>CLIs y niveles</h2>
-      <span class="swarm-sub">${r.scannedAt ? "Barrido " + fmtTime(r.scannedAt) : "Sin barrido"}</span>
+      <span class="swarm-sub">${r.scannedAt ? "Barrido " + fmtTime(r.scannedAt) : "Sin barrido"}${r.quotaCheckedAt ? " · cuotas " + fmtTime(r.quotaCheckedAt) : ""}</span>
     </div>
     ${!r.classified && (r.clis || []).length ? `<div class="swarm-notice"><strong>Modelos sin clasificar</strong><span>El barrido detectó tus CLIs y modelos sin asignar niveles. Tu agente orquestador los clasificará en su primera ejecución, o puedes asignarlos abajo ahora mismo.</span></div>` : ""}
+    ${r.classified && unc.missingClis.length ? `<div class="swarm-notice"><strong>CLIs sin clasificar todavía</strong><span>Hay CLIs con autenticación activa sin modelos en ningún nivel: ${esc(unc.missingClis.join(", "))} (${unc.missingModelsCount} modelos sin clasificar).</span></div>` : ""}
     ${r.classified ? tiersHTML : ""}
     ${rawClisHTML}
   </section>`;
@@ -2492,6 +2509,15 @@ main.addEventListener("click", async (e) => {
   if (e.target.closest("#sw-retry")) return loadSwarm(true);
   const tm = e.target.closest("[data-term]"); if (tm) return openTerminal(tm.dataset.term);
   const oc = e.target.closest("[data-open-card]"); if (oc) return openCard(oc.dataset.openCard);
+  if (e.target.closest("#sw-quota")) {
+    swQuoting = true; render();
+    try {
+      const r = await fetch("/api/swarm/quota", { method: "POST" });
+      if (!r.ok) throw new Error(await r.text());
+      SW = await r.json(); toast("Cuotas actualizadas");
+    } catch (err) { toast(err.message || "Error al revisar cuotas"); }
+    swQuoting = false; render(); return;
+  }
   if (e.target.closest("#sw-scan")) {
     swScanning = true; render();
     try {

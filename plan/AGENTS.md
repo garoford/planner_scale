@@ -18,20 +18,22 @@ desde la raíz del proyecto.
 ## CLI (`node plan/cli.js …`)
 - Sin argumentos: resumen de todo. Úsalo en vez de leer el JSON. `--plan <id>`: solo el tablero de ese plan.
 - `ver <id>`: detalle. Ids: `c` tarjeta, `d` decisión, `fl` flujo.
-- `nueva "título" --col <col> [--plan <id>] [--area <id>] [--fase <id>] [--prio alta|media|baja] [--tier alto|medio|bajo] [--deps c1,c2] [--scope ruta1,ruta2] [--nota "…"] [--flujo <id>]`
+- `nueva "título" --col <col> [--plan <id>] [--area <id>] [--fase <id>] [--prio alta|media|baja] [--tier alto|medio|bajo] [--effort bajo|medio|alto|max] [--deps c1,c2] [--scope ruta1,ruta2] [--nota "…"] [--flujo <id>]`
 - `mover <id> <col>` · `check <id> <n|texto> [off]` · `paso <id> "texto"` · `nota <id> "texto"` · `set <id> <campo> "valor"`
 - `decidir "decisión" [--por "motivo"] [--area <id>] [--ref <enlace|ruta>] [--tarjeta <id>]`
 - `plan "Nombre"`: crea un plan.
 - `adjuntar <id> "ruta" […]`: png, jpg, gif, webp, avif o PDF. `limpiar`: borra adjuntos huérfanos.
 - `validar`: después de editar el JSON a mano.
 - Colmena y runners:
-  - `runners [--raw]`: muestra los niveles (`alto`, `medio`, `bajo`) y cuotas/cooldowns cacheados; con `--raw` muestra el inventario bruto.
+  - `runners [--raw]`: muestra los niveles (`alto`, `medio`, `bajo`), cuotas y CLIs sin clasificar; con `--raw` muestra el inventario bruto completo.
   - `scan`: vuelve a barrer CLIs y modelos de la máquina (no clasifica niveles).
-  - `tier <alto|medio|bajo> <cli:modelo> […]`: clasifica modelos en un nivel (`clear` lo vacía).
+  - `quota [--min <pct>]`: consulta uso/cuota real de cada CLI y marca el umbral mínimo (por defecto 15%).
+  - `classify '{"alto":[…],"medio":[…],"bajo":[…]}'`: clasifica en una sola llamada TODOS los modelos de TODOS los CLIs autenticados.
+  - `tier <alto|medio|bajo> [--add] <cli:modelo> […]`: asigna o añade modelos a un nivel (`clear` lo vacía).
   - `cooldown <cli:modelo> [min]` · `ready <cli:modelo>`: pausa o reactiva un runner.
   - `board [--limit N]` · `post <info|contract|discovery|hold|unhold|error> "msg" [--tarjeta cN]`
   - `hold [cN] "motivo"` · `unhold [cN]`: detiene o libera una tarjeta o toda la colmena.
-  - `swarm [--plan <id>] [--max N] [--test "cmd"] [--dry-run]`: lanza la ejecución paralela.
+  - `swarm [--plan <id>] [--max N] [--min-quota 15] [--test "cmd"] [--dry-run]`: lanza la ejecución paralela multi-CLI.
   - `debug [--stats] [--errores] [--tarjeta cN] [--limit N] [--limpiar]`: tiempos, cuellos de botella y errores.
 
 Fases, áreas, flujos y el nombre del proyecto se editan en `plan.json`: escribe a un `.tmp`, haz rename y
@@ -71,13 +73,19 @@ Si el resumen dice «Plan vacío»:
 
 Trabajo nuevo: `nueva`, no lo hagas sin registrar. Dudas: `nota <id> "Duda: …"` y pregunta.
 
-## Ejecución en paralelo (colmena)
-- Al planificar para ejecución paralela, añade a cada tarjeta de `listo`:
+## Ejecución en paralelo (colmena multi-CLI)
+- **No te limites a tu propio CLI:** al orquestar un plan, aprovecha **todos** los CLIs con autenticación activa que aparecen en `plan/data/runners.json` ejecutando `node plan/cli.js swarm` (en vez de lanzar solo subagentes de tu propia sesión).
+- **Primera orquestación (clasificación completa de TODOS los CLIs):**
+  1. Ejecuta `node plan/cli.js runners --raw` (no re-escanees en cada ejecución).
+  2. Si falta clasificar algún CLI autenticado o sus modelos, clasifica **todos los modelos encontrados de todos los CLIs con auth** en una sola llamada con `node plan/cli.js classify '{"alto":[…],"medio":[…],"bajo":[…]}'`.
+- **Revisión de cuotas antes de asignar:** ejecuta `node plan/cli.js quota` antes de lanzar la colmena. Nunca asignes trabajo a un modelo sin cuota o con cuota muy baja (por defecto se omiten los que están debajo de 15%).
+- **Configuración eficiente por tarjeta:** al dejar tarjetas en `listo`, define:
   - `--tier alto|medio|bajo`: `alto` para arquitectura, contratos, seguridad y primer ejemplo de cada patrón; `medio` para módulos que siguen un patrón ya hecho; `bajo` para tareas mecánicas.
+  - `--effort bajo|medio|alto|max`: ajusta el nivel de razonamiento del modelo según la dificultad real de esa tarjeta (p. ej., un modelo de tier `alto` en una tarea directa puede ir con `--effort bajo` o `medio`; un problema complejo o de concurrencia con `--effort alto` o `max`).
   - `--deps c1,c2`: tarjetas previas obligatorias.
   - `--scope ruta1,ruta2`: archivos o carpetas que la tarjeta posee en exclusiva (Single Owner). Dos tarjetas con `scope` solapado no corren a la vez; las disjuntas corren en paralelo en git worktrees aislados y un integrador único las fusiona una por una.
-- **Primera orquestación (clasificación única):** ejecuta `node plan/cli.js runners` (no re-escanees en cada ejecución). Si el inventario está sin clasificar, revisa los modelos brutos detectados y clasifícalos una sola vez con `node plan/cli.js tier alto …`, `tier medio …` y `tier bajo …`.
-- **Cuotas y bloqueos:** el ejecutor omite runners en cooldown y reencola al siguiente del mismo nivel si alguno agota cuota. Si una tarjeta queda bloqueada o falta una decisión, usa `hold <id> "motivo"` y detente sin improvisar; publica contratos o hallazgos útiles para las siguientes olas con `post contract "…" --tarjeta <id>`.
+- **Relevo en caliente por cuota (mismo tier):** si un agente se queda sin tokens/cuota a mitad de una tarjeta, la colmena guarda su avance parcial en el worktree, pone ese runner en cooldown y cede automáticamente la misma tarjeta al siguiente CLI con cuota **dentro del mismo tier** (`alto` → otro `alto`, `medio` → otro `medio`, `bajo` → otro `bajo`).
+- **Bloqueos y contratos:** si falta una decisión o hay un bloqueo, usa `hold <id> "motivo"` y detente sin improvisar; publica contratos o hallazgos útiles para las siguientes olas con `post contract "…" --tarjeta <id>`.
 
 ## Esquema de plan.json
 ```
@@ -86,7 +94,7 @@ columns[{id,name}]          las 5 de arriba no se borran
 phases[{id,name,goal}]
 areas[{id,name,hue}]
 plans[{id,name}]
-cards[{id,col,plan,phase,area,priority,tier?,depends?,scope?,lease?,title,notes,checklist[{t,done}],files[{file,name,added}]}]
+cards[{id,col,plan,phase,area,priority,tier?,effort?,depends?,scope?,lease?,title,notes,checklist[{t,done}],files[{file,name,added}]}]
 decisions[{id,text,why,area,ref,date}]
 flows[{id,title,area,description,source,updated,cards[cardId]}]
 ```
