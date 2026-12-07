@@ -2,5 +2,7 @@
 data/.lock
 data/runners.json
 data/swarm.json
+data/debug.jsonl
+data/debug.prev.jsonl
 data/logs/
 data/.worktrees/

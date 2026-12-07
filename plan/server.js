@@ -11,9 +11,10 @@ const { spawn } = require("child_process");
 const { migrate } = require("./migrate");
 const { FILES, FILE_TYPES, MAX_FILE, fileName } = require("./files");
 const {
-  DATA_DIR, PLAN_FILE, BOARD_KINDS,
-  withLock, readPlanRaw, writePlanAtomic,
+  DATA_DIR, PLAN_FILE, LOGS_DIR, BOARD_KINDS,
+  withLock, getLastLockWaitMs, readPlanRaw, writePlanAtomic,
   appendBoard, readBoard, activeHolds, readSwarmState,
+  logDebug, readDebug, clearDebug, summarizeDebug,
 } = require("./store");
 const runners = require("./runners");
 
@@ -62,18 +63,57 @@ fs.watch(DATA_DIR, (_, file) => {
   if (!f || f.startsWith("plan.json")) {
     clearTimeout(watchPlanT); watchPlanT = setTimeout(broadcastPlan, 60);
   }
-  if (!f || f.startsWith("runners.json") || f.startsWith("board.jsonl") || f.startsWith("swarm.json")) {
+  if (!f || f.startsWith("runners.json") || f.startsWith("board.jsonl") || f.startsWith("swarm.json") || f.startsWith("debug.jsonl")) {
     clearTimeout(watchSwarmT); watchSwarmT = setTimeout(broadcastSwarm, 80);
   }
 });
 setInterval(() => { for (const res of clients) res.write(": ping\n\n"); }, 25000);
 
+const MAX_LOG_TAIL = 256 * 1024;
+const stripAnsi = (s) => String(s || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
+
+function listLogs() {
+  try {
+    return fs.readdirSync(LOGS_DIR)
+      .filter((f) => f.endsWith(".log") && !f.endsWith("-conflict.log"))
+      .map((f) => {
+        const st = fs.statSync(path.join(LOGS_DIR, f));
+        return { cardId: f.slice(0, -4), size: st.size, updatedAt: st.mtime.toISOString() };
+      })
+      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+      .slice(0, 30);
+  } catch {
+    return [];
+  }
+}
+
+function readLogRange(file, offset = 0) {
+  try {
+    const st = fs.statSync(file);
+    const size = st.size;
+    if (size === 0) return { exists: true, size: 0, text: "" };
+    const start = offset > 0 ? Math.min(offset, size) : Math.max(0, size - MAX_LOG_TAIL);
+    const len = size - start;
+    if (len <= 0) return { exists: true, size, text: "" };
+    const fd = fs.openSync(file, "r");
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, start);
+    fs.closeSync(fd);
+    return { exists: true, size, text: stripAnsi(buf.toString("utf8")) };
+  } catch {
+    return { exists: false, size: 0, text: "" };
+  }
+}
+
 function swarmPayload() {
+  const dbg = readDebug({ limit: 0 });
   return {
     runners: runners.readRunners(),
     board: readBoard({ limit: 80 }),
     holds: activeHolds(),
     state: readSwarmState(),
+    logs: listLogs(),
+    debug: { stats: summarizeDebug(dbg), events: dbg.slice(-60) },
   };
 }
 
@@ -88,14 +128,21 @@ http
     }
 
     if (url === "/api/plan" && req.method === "PUT") {
+      const t0 = Date.now();
       try {
         const body = await readBody(req);
         let obj;
-        try { obj = JSON.parse(body); migrate(obj); } catch { return send(res, 400, "JSON inválido"); }
+        try { obj = JSON.parse(body); migrate(obj); } catch {
+          logDebug({ src: "http", op: "PUT /api/plan", ok: false, ms: Date.now() - t0, error: "JSON inválido" });
+          return send(res, 400, "JSON inválido");
+        }
         const cols = Array.isArray(obj.columns) ? new Set(obj.columns.map((c) => c && c.id)) : null;
         const bad = !cols || !cols.size || !Array.isArray(obj.cards) || !Array.isArray(obj.flows || []) || !Array.isArray(obj.decisions)
           || obj.cards.some((c) => !c || !c.id || !cols.has(c.col));
-        if (bad) return send(res, 400, "Plan con estructura inválida; no se guarda.");
+        if (bad) {
+          logDebug({ src: "http", op: "PUT /api/plan", ok: false, ms: Date.now() - t0, error: "estructura inválida" });
+          return send(res, 400, "Plan con estructura inválida; no se guarda.");
+        }
 
         const ifMatch = req.headers["if-match"];
         const out = withLock(() => {
@@ -106,13 +153,29 @@ http
           const json = writePlanAtomic(obj);
           return { conflict: false, etag: tag(json) };
         });
-        if (out.conflict) return send(res, 409, JSON.stringify({ etag: out.etag, plan: out.plan }), "application/json");
+        if (out.conflict) {
+          logDebug({ src: "http", op: "PUT /api/plan", ok: false, ms: Date.now() - t0, lockWaitMs: getLastLockWaitMs(), error: "409 ETag conflict" });
+          return send(res, 409, JSON.stringify({ etag: out.etag, plan: out.plan }), "application/json");
+        }
         lastTag = out.etag;
+        logDebug({ src: "http", op: "PUT /api/plan", ok: true, ms: Date.now() - t0, lockWaitMs: getLastLockWaitMs(), meta: { cards: obj.cards.length } });
         for (const c of clients) c.write(`data: ${lastTag}\n\n`);
         return send(res, 200, JSON.stringify({ etag: lastTag }), "application/json");
       } catch (err) {
+        logDebug({ src: "http", op: "PUT /api/plan", ok: false, ms: Date.now() - t0, error: err.message });
         return send(res, 500, err.message || "Error al guardar");
       }
+    }
+
+    /* ---------- API Debug y tiempos ---------- */
+    if (url === "/api/debug" && req.method === "GET") {
+      const entries = readDebug({ limit: 0 });
+      return send(res, 200, JSON.stringify({ stats: summarizeDebug(entries), events: entries.slice(-120) }), "application/json");
+    }
+    if (url === "/api/debug" && req.method === "DELETE") {
+      clearDebug();
+      broadcastSwarm();
+      return send(res, 200, JSON.stringify({ cleared: true }), "application/json");
     }
 
     /* ---------- API Colmena ---------- */
@@ -195,6 +258,54 @@ http
       try { process.kill(st.pid, "SIGTERM"); } catch {}
       setTimeout(broadcastSwarm, 300);
       return send(res, 200, JSON.stringify({ stopped: true }), "application/json");
+    }
+
+    /* ---------- Logs en vivo por agente (modal Terminal) ---------- */
+    const logStreamM = url.match(/^\/api\/swarm\/logs\/([\w-]+)\/stream$/);
+    if (logStreamM && req.method === "GET") {
+      const cardId = logStreamM[1];
+      const file = path.join(LOGS_DIR, `${cardId}.log`);
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive" });
+      const init = readLogRange(file, 0);
+      let pos = init.size;
+      const workerInfo = () => {
+        const st = readSwarmState();
+        const w = st.running && st.workers ? st.workers[cardId] : null;
+        return { active: Boolean(w), runner: w?.runner || "", stage: w?.stage || "", title: w?.title || "" };
+      };
+      res.write(`event: init\ndata: ${JSON.stringify({ cardId, ...init, ...workerInfo() })}\n\n`);
+      let lastActive = workerInfo().active;
+      const iv = setInterval(() => {
+        const chunk = readLogRange(file, pos);
+        const info = workerInfo();
+        if (chunk.size < pos) {
+          // Archivo truncado o recreado
+          const fresh = readLogRange(file, 0);
+          pos = fresh.size;
+          res.write(`event: init\ndata: ${JSON.stringify({ cardId, ...fresh, ...info })}\n\n`);
+          lastActive = info.active;
+          return;
+        }
+        if (chunk.text) {
+          pos = chunk.size;
+          res.write(`event: chunk\ndata: ${JSON.stringify({ text: chunk.text, size: chunk.size, ...info })}\n\n`);
+        } else if (info.active !== lastActive) {
+          res.write(`event: status\ndata: ${JSON.stringify(info)}\n\n`);
+        }
+        lastActive = info.active;
+      }, 350);
+      const ping = setInterval(() => res.write(": ping\n\n"), 20000);
+      req.on("close", () => { clearInterval(iv); clearInterval(ping); });
+      return;
+    }
+
+    const logGetM = url.match(/^\/api\/swarm\/logs\/([\w-]+)$/);
+    if (logGetM && req.method === "GET") {
+      const cardId = logGetM[1];
+      const file = path.join(LOGS_DIR, `${cardId}.log`);
+      const st = readSwarmState();
+      const w = st.running && st.workers ? st.workers[cardId] : null;
+      return send(res, 200, JSON.stringify({ cardId, ...readLogRange(file, 0), active: Boolean(w), runner: w?.runner || "", stage: w?.stage || "" }), "application/json");
     }
 
     if (url === "/api/events") {

@@ -9,6 +9,8 @@ const DATA_DIR = path.join(__dirname, "data");
 const PLAN_FILE = path.join(DATA_DIR, "plan.json");
 const LOCK_FILE = path.join(DATA_DIR, ".lock");
 const BOARD_FILE = path.join(DATA_DIR, "board.jsonl");
+const DEBUG_FILE = path.join(DATA_DIR, "debug.jsonl");
+const DEBUG_MAX_BYTES = 5 * 1024 * 1024;
 const SWARM_FILE = path.join(DATA_DIR, "swarm.json");
 const LOGS_DIR = path.join(DATA_DIR, "logs");
 const WORKTREES_DIR = path.join(DATA_DIR, ".worktrees");
@@ -24,9 +26,14 @@ function ensureDataDir() {
 }
 
 // Lock atómico con recuperación de locks viejos (si un proceso murió sin soltarlo).
+// Expone lockWaitMs para medir contención en el log de debug.
+let lastLockWaitMs = 0;
+const getLastLockWaitMs = () => lastLockWaitMs;
+
 function withLock(fn, { timeoutMs = 6000, staleMs = 30000 } = {}) {
   ensureDataDir();
-  const deadline = Date.now() + timeoutMs;
+  const waitStart = Date.now();
+  const deadline = waitStart + timeoutMs;
   let fd = null;
   while (fd === null) {
     try {
@@ -37,17 +44,26 @@ function withLock(fn, { timeoutMs = 6000, staleMs = 30000 } = {}) {
       if (err.code !== "EEXIST") throw err;
       try {
         const st = fs.statSync(LOCK_FILE);
-        if (Date.now() - st.mtimeMs > staleMs) {
+        let ownerDead = false;
+        try {
+          const info = JSON.parse(fs.readFileSync(LOCK_FILE, "utf8"));
+          if (info && Number.isInteger(info.pid) && info.pid !== process.pid) {
+            try { process.kill(info.pid, 0); } catch (e) { if (e.code === "ESRCH") ownerDead = true; }
+          }
+        } catch {}
+        if (ownerDead || Date.now() - st.mtimeMs > staleMs) {
           fs.rmSync(LOCK_FILE, { force: true });
           continue;
         }
       } catch {}
       if (Date.now() >= deadline) {
+        lastLockWaitMs = Date.now() - waitStart;
         throw new Error("No se pudo obtener el lock de plan/data/.lock (otro proceso bloqueado).");
       }
       sleepSync(20 + Math.floor(Math.random() * 25));
     }
   }
+  lastLockWaitMs = Date.now() - waitStart;
   try {
     return fn();
   } finally {
@@ -137,6 +153,145 @@ function activeHolds(entries = null) {
   return [...map.values()];
 }
 
+/* ---------- Log de debug y tiempos (debug.jsonl) ---------- */
+function rotateDebugIfNeeded() {
+  try {
+    const st = fs.statSync(DEBUG_FILE);
+    if (st.size >= DEBUG_MAX_BYTES) {
+      fs.renameSync(DEBUG_FILE, path.join(DATA_DIR, "debug.prev.jsonl"));
+    }
+  } catch {}
+}
+
+function logDebug(ev = {}) {
+  if (process.env.PLANNER_NO_DEBUG === "1") return null;
+  try {
+    ensureDataDir();
+    rotateDebugIfNeeded();
+    const entry = {
+      ts: new Date().toISOString(),
+      pid: process.pid,
+      src: ev.src || "cli",
+      op: ev.op || "",
+      ok: ev.ok !== false,
+      ms: Math.max(0, Math.round(Number(ev.ms) || 0)),
+      ...(ev.lockWaitMs ? { lockWaitMs: Math.round(ev.lockWaitMs) } : {}),
+      ...(ev.card ? { card: ev.card } : {}),
+      ...(ev.runner ? { runner: ev.runner } : {}),
+      ...(ev.tier ? { tier: ev.tier } : {}),
+      ...(ev.args ? { args: ev.args } : {}),
+      ...(ev.error ? { error: String(ev.error).slice(0, 400) } : {}),
+      ...(ev.meta && Object.keys(ev.meta).length ? { meta: ev.meta } : {}),
+    };
+    fs.appendFileSync(DEBUG_FILE, JSON.stringify(entry) + "\n", "utf8");
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+function readDebug({ limit = 100, src = "", op = "", card = "", onlyErrors = false } = {}) {
+  let raw = "";
+  try { raw = fs.readFileSync(DEBUG_FILE, "utf8"); } catch { return []; }
+  const out = [];
+  for (const line of raw.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const e = JSON.parse(line);
+      if (src && e.src !== src) continue;
+      if (op && e.op !== op) continue;
+      if (card && e.card !== card) continue;
+      if (onlyErrors && e.ok !== false) continue;
+      out.push(e);
+    } catch {}
+  }
+  return limit > 0 ? out.slice(-limit) : out;
+}
+
+function clearDebug() {
+  try { fs.rmSync(DEBUG_FILE, { force: true }); } catch {}
+}
+
+function summarizeDebug(entries = null) {
+  const list = entries || readDebug({ limit: 0 });
+  const byOp = new Map();
+  const byCard = new Map();
+  const byRunner = new Map();
+  let totalErrors = 0, maxLockWaitMs = 0, totalMs = 0;
+
+  // Calcula también tiempos entre comandos CLI consecutivos (tiempo pensando/programando)
+  let prevCliTs = null;
+  const cliGaps = [];
+
+  for (const e of list) {
+    const ms = Number(e.ms) || 0;
+    totalMs += ms;
+    if (e.ok === false) totalErrors++;
+    if ((e.lockWaitMs || 0) > maxLockWaitMs) maxLockWaitMs = e.lockWaitMs;
+
+    if (e.src === "cli") {
+      const t = Date.parse(e.ts);
+      if (prevCliTs && t > prevCliTs && t - prevCliTs < 30 * 60 * 1000) cliGaps.push(t - prevCliTs);
+      prevCliTs = t;
+    }
+
+    const opKey = `${e.src}:${e.op || "?"}`;
+    const o = byOp.get(opKey) || { key: opKey, count: 0, errors: 0, totalMs: 0, maxMs: 0, values: [] };
+    o.count++; if (e.ok === false) o.errors++; o.totalMs += ms; if (ms > o.maxMs) o.maxMs = ms; o.values.push(ms);
+    byOp.set(opKey, o);
+
+    if (e.card) {
+      const c = byCard.get(e.card) || { card: e.card, events: 0, errors: 0, totalMs: 0, workerMs: 0, mergeMs: 0, firstTs: e.ts, lastTs: e.ts };
+      c.events++; if (e.ok === false) c.errors++; c.totalMs += ms;
+      if (e.src === "swarm" && e.op === "worker_run") c.workerMs += ms;
+      if (e.src === "swarm" && (e.op === "merge" || e.op === "rebase")) c.mergeMs += ms;
+      c.lastTs = e.ts;
+      byCard.set(e.card, c);
+    }
+
+    if (e.runner) {
+      const r = byRunner.get(e.runner) || { runner: e.runner, runs: 0, errors: 0, quotaErrors: 0, totalMs: 0 };
+      r.runs++; if (e.ok === false) r.errors++; if (e.meta?.quota) r.quotaErrors++; r.totalMs += ms;
+      byRunner.set(e.runner, r);
+    }
+  }
+
+  const p95 = (arr) => {
+    if (!arr.length) return 0;
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.min(s.length - 1, Math.floor(s.length * 0.95))];
+  };
+
+  const ops = [...byOp.values()]
+    .map((o) => ({ key: o.key, count: o.count, errors: o.errors, avgMs: Math.round(o.totalMs / o.count), p95Ms: p95(o.values), maxMs: o.maxMs, totalMs: o.totalMs }))
+    .sort((a, b) => b.totalMs - a.totalMs);
+
+  const cards = [...byCard.values()]
+    .map((c) => ({ ...c, wallMs: Math.max(0, Date.parse(c.lastTs) - Date.parse(c.firstTs)) }))
+    .sort((a, b) => b.wallMs - a.wallMs);
+
+  const runnersArr = [...byRunner.values()]
+    .map((r) => ({ ...r, avgMs: Math.round(r.totalMs / r.runs) }))
+    .sort((a, b) => b.totalMs - a.totalMs);
+
+  const slowest = [...list].sort((a, b) => (b.ms || 0) - (a.ms || 0)).slice(0, 8);
+  const recentErrors = list.filter((e) => e.ok === false).slice(-10);
+  const avgGapMs = cliGaps.length ? Math.round(cliGaps.reduce((a, b) => a + b, 0) / cliGaps.length) : 0;
+
+  return {
+    totalEvents: list.length,
+    totalErrors,
+    totalMs,
+    maxLockWaitMs,
+    avgCliGapMs: avgGapMs,
+    ops,
+    cards,
+    runners: runnersArr,
+    slowest,
+    recentErrors,
+  };
+}
+
 /* ---------- Estado de ejecución de la colmena (swarm.json) ---------- */
 function readSwarmState() {
   try {
@@ -210,10 +365,11 @@ function hasCycle(cards) {
 }
 
 module.exports = {
-  DATA_DIR, PLAN_FILE, LOCK_FILE, BOARD_FILE, SWARM_FILE, LOGS_DIR, WORKTREES_DIR,
+  DATA_DIR, PLAN_FILE, LOCK_FILE, BOARD_FILE, DEBUG_FILE, SWARM_FILE, LOGS_DIR, WORKTREES_DIR,
   BOARD_KINDS, TIERS,
-  withLock, readPlanRaw, readPlan, writePlanAtomic, updatePlan,
+  withLock, getLastLockWaitMs, readPlanRaw, readPlan, writePlanAtomic, updatePlan,
   appendBoard, readBoard, activeHolds,
+  logDebug, readDebug, clearDebug, summarizeDebug,
   readSwarmState, writeSwarmState,
   normScopeItem, scopesOverlap, hasCycle,
 };

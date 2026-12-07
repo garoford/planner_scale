@@ -8,6 +8,7 @@ desde la raíz del proyecto.
 - `data/files/`: adjuntos de las tarjetas.
 - `data/runners.json`: inventario local de CLIs, modelos y cuotas (ignorado por git).
 - `data/board.jsonl`: muro append-only de contratos, hallazgos y holds entre agentes.
+- `data/debug.jsonl`: log automático de tiempos, locks y errores de cada comando/agente (ignorado por git).
 - `cli.js`: lee y cambia el plan con lock atómico, valida cada cambio.
 - `runners.js` + `swarm.js`: barrido de CLIs y ejecución paralela en git worktrees.
 - `server.js` + `index.html`: la página, `node plan/server.js` → http://localhost:5171 (`PORT` para cambiarlo).
@@ -31,6 +32,7 @@ desde la raíz del proyecto.
   - `board [--limit N]` · `post <info|contract|discovery|hold|unhold|error> "msg" [--tarjeta cN]`
   - `hold [cN] "motivo"` · `unhold [cN]`: detiene o libera una tarjeta o toda la colmena.
   - `swarm [--plan <id>] [--max N] [--test "cmd"] [--dry-run]`: lanza la ejecución paralela.
+  - `debug [--stats] [--errores] [--tarjeta cN] [--limit N] [--limpiar]`: tiempos, cuellos de botella y errores.
 
 Fases, áreas, flujos y el nombre del proyecto se editan en `plan.json`: escribe a un `.tmp`, haz rename y
 ejecuta `validar`. Ids nuevos: siguiente número del prefijo. Fechas: `YYYY-MM-DD`.

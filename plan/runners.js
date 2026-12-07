@@ -10,7 +10,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { execFile } = require("child_process");
-const { DATA_DIR, TIERS } = require("./store");
+const { DATA_DIR, TIERS, logDebug } = require("./store");
 
 const RUNNERS_FILE = process.env.PLANNER_RUNNERS || path.join(DATA_DIR, "runners.json");
 const HOME = os.homedir();
@@ -280,6 +280,59 @@ async function probeGrokBuild() {
   };
 }
 
+function stripAnsi(s) {
+  return String(s || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\r[^\n]*\r/g, "\n");
+}
+
+async function probeAgy() {
+  const binPath = whichSync("agy");
+  if (!binPath) return null;
+  const [ver, list, usage] = await Promise.all([
+    execAsync("agy", ["--version"], 3000),
+    execAsync("agy", ["models"], 5000),
+    execAsync("agy", ["usage"], 5000),
+  ]);
+  const models = [];
+  const meta = {};
+  if (list.ok) {
+    for (const raw of stripAnsi(list.stdout).split(/\r?\n/)) {
+      const m = raw.trim().match(/^([a-z0-9][a-z0-9._:/-]+)\t+(.+)$/i);
+      if (m) {
+        models.push(m[1].trim());
+        meta[m[1].trim()] = { label: m[2].trim() };
+      }
+    }
+  }
+  const quota = [];
+  if (usage.ok) {
+    for (const raw of stripAnsi(usage.out).split(/\r?\n/)) {
+      const m = raw.trim().match(/^(.+?)\s+(Weekly|Five Hour)\s+Limit Remaining\s+(\d+%)\s+(.+)$/i);
+      if (m) {
+        quota.push({
+          group: m[1].trim(),
+          window: m[2].toLowerCase() === "weekly" ? "semanal" : "5h",
+          remainingPct: parseInt(m[3], 10),
+          resetAt: m[4].trim(),
+        });
+      }
+    }
+  }
+  const auth = Boolean(models.length || quota.length || exists(HOME, ".gemini", "antigravity-cli"));
+  if (!models.length) models.push("default");
+  return {
+    id: "agy",
+    name: "Antigravity CLI",
+    bin: "agy",
+    path: binPath,
+    version: firstLine(ver.out),
+    auth,
+    models: uniq(models),
+    ...(Object.keys(meta).length ? { modelMeta: meta } : {}),
+    ...(quota.length ? { quota } : {}),
+    modelSource: list.ok ? "cli" : "fallback",
+  };
+}
+
 /* ---------- Persistencia de runners.json ---------- */
 
 function defaultData() {
@@ -333,23 +386,36 @@ function expireCooldowns(d) {
 
 async function scan() {
   const prev = readRunners();
+  const t0 = Date.now();
+  const timed = async (name, fn) => {
+    const s = Date.now();
+    const res = await fn();
+    if (res) {
+      res.probeMs = Date.now() - s;
+      logDebug({ src: "scan", op: `probe_${name}`, ok: true, ms: res.probeMs, meta: { models: res.models.length, auth: res.auth } });
+    }
+    return res;
+  };
   const found = (await Promise.all([
-    probeClaude(),
-    probeGemini(),
-    probeCodex(),
-    probeOpencode(),
-    probePi(),
-    probeGrokBuild(),
+    timed("claude", probeClaude),
+    timed("gemini", probeGemini),
+    timed("codex", probeCodex),
+    timed("opencode", probeOpencode),
+    timed("pi", probePi),
+    timed("grok", probeGrokBuild),
+    timed("agy", probeAgy),
   ])).filter(Boolean);
 
   const next = {
     version: 1,
     scannedAt: new Date().toISOString(),
+    scanMs: Date.now() - t0,
     classified: prev.classified,
     clis: found,
     tiers: prev.tiers,
     state: prev.state,
   };
+  logDebug({ src: "scan", op: "scan_total", ok: true, ms: next.scanMs, meta: { clis: found.length, models: found.reduce((n, c) => n + c.models.length, 0) } });
   return writeRunners(next);
 }
 
@@ -532,6 +598,11 @@ function buildCommand(cliObj, model, prompt) {
         bin,
         args: ["-p", prompt, ...(m ? ["-m", m] : []), "--always-approve", "--no-memory", "--no-subagents"],
       };
+    case "agy":
+      return {
+        bin,
+        args: ["-p", prompt, ...(m ? ["--model", m] : []), "--dangerously-skip-permissions"],
+      };
     default:
       // Soporte para runners custom (p. ej. pruebas o CLIs añadidos a mano en runners.json)
       if (Array.isArray(cliObj.argsTemplate)) {
@@ -558,6 +629,9 @@ function formatSummary(d, { raw = false } = {}) {
     lines.push(d.classified ? "\n## Inventario bruto (CLIs y modelos)" : "\n## Sin clasificar todavía (clasifica en alto / medio / bajo con: node plan/cli.js tier <nivel> <cli:modelo>…)");
     for (const c of d.clis) {
       lines.push(`- ${c.id} (${c.name} · bin: ${c.bin} · ${c.auth ? "auth ok" : "sin auth"} · ${c.version || ""})`);
+      if (c.quota?.length) {
+        lines.push(`  cuota: ${c.quota.map((q) => `${q.group} (${q.window}) ${q.remainingPct}%`).join(" · ")}`);
+      }
       lines.push(`  modelos (${c.models.length}): ${c.models.join(", ")}`);
     }
   }

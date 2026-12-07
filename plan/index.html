@@ -340,8 +340,13 @@ input.lane-name:focus { background: var(--surface); box-shadow: 0 0 0 2px var(--
 .card.sel { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 .card.dragging { opacity: .35; }
 .card.is-done .card-title { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--line); }
-.card-top { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; font-size: 12.5px; color: var(--ink-2); }
-.card-top .dot { width: 8px; height: 8px; border-radius: 50%; background: oklch(var(--area-l) var(--area-c) var(--h)); }
+.card-top { display: flex; align-items: center; gap: 6px; margin-bottom: 5px; font-size: 12.5px; color: var(--ink-2); min-width: 0; }
+.card-id {
+  flex: none; padding: 2px 6px; border-radius: 5px; background: var(--lane); color: var(--ink-2);
+  font: 11.5px/1.25 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-variant-numeric: tabular-nums;
+}
+.card-area { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.card-top .dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: oklch(var(--area-l) var(--area-c) var(--h)); }
 .prio { margin-left: auto; font-size: 11.5px; font-weight: 600; letter-spacing: .02em; }
 .prio[data-p="alta"] { color: var(--danger); }
 .prio[data-p="baja"] { color: var(--ink-3); font-weight: 500; }
@@ -419,7 +424,38 @@ input.lane-name:focus { background: var(--surface); box-shadow: 0 0 0 2px var(--
   display: grid; gap: 4px; padding: 9px 11px; border-radius: 8px; background: var(--bg); border: 1px solid var(--line);
 }
 .worker-top { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 13.5px; font-weight: 550; }
+.worker-top .term-btn { margin-left: auto; height: 28px; padding: 0 10px; font-size: 12.5px; }
 .worker-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.recent-terms { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--ink-2); }
+.recent-terms .btn.sm { height: 28px; padding: 0 9px; font-size: 12.5px; }
+.cli-quota { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+/* Modal de terminal en vivo por agente */
+dialog.term-dlg {
+  border: 1px solid var(--line); padding: 0; border-radius: 12px; background: var(--surface); color: var(--ink);
+  box-shadow: var(--shadow-lift); width: min(860px, calc(100vw - 24px)); height: min(76vh, 640px);
+  max-width: 100vw; max-height: calc(100dvh - 24px); overscroll-behavior: contain;
+}
+dialog.term-dlg[open] { display: flex; flex-direction: column; }
+dialog.term-dlg::backdrop { background: oklch(0.15 0.01 255 / 0.55); }
+.term-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 10px 14px; border-bottom: 1px solid var(--line); flex: none;
+}
+.term-titles { display: grid; gap: 1px; min-width: 0; flex: 1; }
+.term-titles h2 { margin: 0; font-size: 14.5px; font-weight: 650; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.term-meta { font-size: 12px; color: var(--ink-2); display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.term-state { font-weight: 600; color: var(--ink-2); }
+.term-state[data-live="true"] { color: var(--ok-ink); }
+.term-tools { display: flex; align-items: center; gap: 6px; flex: none; }
+.term-tools .btn.sm { height: 30px; padding: 0 10px; font-size: 12.5px; }
+.term-out {
+  flex: 1; min-height: 0; margin: 0; padding: 14px 16px; overflow: auto; overscroll-behavior: contain;
+  background: #14171d; color: #e7ebf0;
+  font: 12.5px/1.55 ui-monospace, "SFMono-Regular", "JetBrains Mono", Menlo, Consolas, monospace;
+  white-space: pre-wrap; word-break: break-word; tab-size: 2;
+}
+.term-out:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .board-form { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .board-form select { width: 120px; height: 34px; font-size: 13px; }
 .board-form .inp { flex: 1 1 180px; height: 34px; font-size: 13px; }
@@ -435,6 +471,18 @@ input.lane-name:focus { background: var(--surface); box-shadow: 0 0 0 2px var(--
 .b-kind[data-k="contract"] { color: var(--accent); }
 .b-msg { color: var(--ink); overflow-wrap: anywhere; min-width: 0; }
 .b-who { color: var(--ink-3); font-size: 12px; margin-left: 4px; }
+.dbg-tools { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.dbg-tools select { width: auto; height: 30px; font-size: 12.5px; padding: 0 26px 0 8px; }
+.dbg-tools .btn.sm { height: 30px; padding: 0 10px; font-size: 12.5px; }
+.dbg-table { display: grid; gap: 4px; }
+.dbg-row {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; gap: 8px; align-items: baseline;
+  padding: 5px 8px; border-radius: 6px; background: var(--bg); font-size: 12.5px; font-variant-numeric: tabular-nums;
+}
+.dbg-row .op { font: 12px/1.3 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dbg-row .err { color: var(--danger-ink); font-weight: 600; }
+.dbg-ms { font: 12px/1.2 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; color: var(--ink-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.dbg-err { color: var(--danger-ink); font-weight: 550; }
 @media (max-width: 900px) { .swarm-grid { grid-template-columns: 1fr; } }
 @media (max-width: 640px) {
   .swarm { padding: 0 12px 24px; }
@@ -930,6 +978,26 @@ dialog.viewer::backdrop { background: oklch(0.12 0.01 270 / 0.88); }
   </form>
 </dialog>
 
+<dialog class="term-dlg" id="term-dlg" aria-labelledby="term-title">
+  <div class="term-head">
+    <div class="term-titles">
+      <h2 id="term-title">Terminal del agente</h2>
+      <div class="term-meta">
+        <span class="term-state" id="term-state" data-live="false">Conectando…</span>
+        <span id="term-sub" translate="no"></span>
+      </div>
+    </div>
+    <div class="term-tools">
+      <button class="btn sm" id="term-follow" type="button" aria-pressed="true">Autoscroll</button>
+      <button class="btn sm" id="term-copy" type="button">Copiar</button>
+      <button class="btn ghost icon" id="term-close" type="button" title="Cerrar (Esc)" aria-label="Cerrar terminal">
+        <svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+  </div>
+  <pre class="term-out" id="term-out" tabindex="0" aria-live="off"></pre>
+</dialog>
+
 <div class="toast" id="toast" role="status"><span id="toast-msg"></span><button id="toast-undo">Deshacer</button></div>
 
 <script>
@@ -943,7 +1011,8 @@ const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "
 const fmtTime = (iso) => { try { return TIME_FMT.format(new Date(iso)); } catch { return ""; } };
 
 let fsel = null, editing = false;
-let S = null, SW = null, swLoading = false, swError = "", swScanning = false, swPlan = "", swMax = 3, swTest = "", swAllowUnscoped = false;
+let S = null, SW = null, swLoading = false, swError = "", swScanning = false, swPlan = "", swMax = 3, swTest = "", swAllowUnscoped = false, dbgFilter = "all";
+const fmtMs = (ms) => (ms >= 60000 ? (ms / 60000).toFixed(1) + "m" : ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms || 0) + "ms");
 let view = "board", sel = null, dsel = null, filter = new Set(), query = "", dragId = null, composing = null;
 
 /* ---------- Persistencia ---------- */
@@ -1093,7 +1162,7 @@ const plan = (id) => S.plans.find((p) => p.id === id);
 const curPlan = () => (plan(planSel) ? planSel : (planSel = S.plans[0].id));
 const inPlan = (c) => c.plan === curPlan();
 const visible = (c) => matchArea(c.area) && (view !== "board" || inPlan(c)) &&
-  (!query || (c.title + " " + c.notes + " " + c.checklist.map((x) => x.t).join(" ")).toLowerCase().includes(query));
+  (!query || (c.id + " #" + c.id + " " + c.title + " " + c.notes + " " + c.checklist.map((x) => x.t).join(" ")).toLowerCase().includes(query));
 const visibleDec = (d) => matchArea(d.area) && (!query || [d.text, d.why, d.ref].join(" ").toLowerCase().includes(query));
 const domain = (u) => { try { return new URL(u).hostname.replace(/^www\./, ""); } catch { return ""; } };
 const isHttp = (u) => /^https?:\/\//i.test(u || "");
@@ -1110,6 +1179,7 @@ const I = {
   clip: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m20 11-8.5 8.5a5 5 0 0 1-7-7L13 4a3.5 3.5 0 0 1 5 5l-8.5 8.5a2 2 0 0 1-3-3L14 7"/></svg>',
   caret: '<svg class="i caret" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 10 5 5 5-5"/></svg>',
   link: '<svg class="i" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 6 0l3-3a4 4 0 0 0-6-6l-1 1M14 10a4 4 0 0 0-6 0l-3 3a4 4 0 0 0 6 6l1-1"/></svg>',
+  term: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 10 3 2.5L7 15m5 0h5"/></svg>',
 };
 
 /* ---------- Render ---------- */
@@ -1278,7 +1348,7 @@ function cardHTML(c) {
   // El plan se nombra en la tarjeta solo cuando se ven varios planes a la vez
   const showPlan = view === "roadmap" && c.plan !== curPlan() && plan(c.plan);
   return `<article class="card${sel === c.id ? " sel" : ""}${isDone ? " is-done" : ""}" draggable="true" tabindex="0" role="button" data-id="${c.id}" style="--h:${a.hue}">
-    ${a.none && c.priority === "media" ? "" : `<div class="card-top">${a.none ? "" : `<span class="dot"></span>${esc(a.name)}`}<span class="prio" data-p="${c.priority}">${c.priority === "alta" ? "Alta" : c.priority === "baja" ? "Baja" : ""}</span></div>`}
+    <div class="card-top"><span class="card-id" translate="no">#${esc(c.id)}</span>${a.none ? "" : `<span class="dot"></span><span class="card-area">${esc(a.name)}</span>`}<span class="prio" data-p="${c.priority}">${c.priority === "alta" ? "Alta" : c.priority === "baja" ? "Baja" : ""}</span></div>
     <div class="card-title">${esc(c.title)}</div>
     ${ask ? `<div class="card-ask"><b>Falta decidir</b> ${esc(ask)}</div>` : ""}
     <div class="card-meta">
@@ -2302,6 +2372,7 @@ function swarmHTML() {
             <strong translate="no">${esc(c.name)} (${esc(c.bin)})</strong>
             <span class="swarm-sub">${c.auth ? "Auth lista" : "Sin auth"}${c.version ? " · " + esc(c.version) : ""}</span>
           </div>
+          ${c.quota?.length ? `<div class="cli-quota">${c.quota.map((q) => `<span>${esc(q.group)} (${esc(q.window)}): <strong>${q.remainingPct}%</strong></span>`).join("")}</div>` : ""}
           <div class="cli-models">${(c.models || []).map((m) => {
             const spec = `${c.id}:${m}`, cur = modelTierOf(r.tiers || {}, spec);
             return `<div class="model-row">
@@ -2318,6 +2389,8 @@ function swarmHTML() {
       </details>`
     : `<p class="swarm-empty">Todavía no se escanearon los CLIs de esta máquina. Pulsa “Escanear CLIs” para detectar qué agentes y modelos tienes instalados.</p>`;
 
+  const activeIds = new Set(workerList.map((w) => w.cardId));
+  const recentLogs = (SW?.logs || []).filter((l) => !activeIds.has(l.cardId)).slice(0, 8);
   const workersSec = `<section class="swarm-sec" aria-label="Ejecución actual">
     <div class="swarm-head">
       <h2>Ejecución en curso</h2>
@@ -2329,6 +2402,7 @@ function swarmHTML() {
           <div class="worker-top">
             <button class="ref" type="button" data-open-card="${esc(w.cardId)}">#${esc(w.cardId)}</button>
             <span>${esc(w.title || w.cardId)}</span>
+            <button class="btn sm term-btn" type="button" data-term="${esc(w.cardId)}" aria-label="Abrir terminal de #${esc(w.cardId)}">${I.term}Terminal</button>
           </div>
           <div class="worker-meta">
             <span translate="no">${esc(w.runner)}</span>
@@ -2338,6 +2412,9 @@ function swarmHTML() {
           </div>
         </div>`).join("")}</div>`
       : `<p class="swarm-empty">Ningún agente ejecutando ahora. Deja tarjetas con nivel y archivos en “Listo para construir” y pulsa Ejecutar.</p>`}
+    ${recentLogs.length
+      ? `<div class="recent-terms"><span>Terminales recientes:</span>${recentLogs.map((l) => `<button class="btn sm" type="button" data-term="${esc(l.cardId)}">${I.term}#${esc(l.cardId)}</button>`).join("")}</div>`
+      : ""}
   </section>`;
 
   const runnersSec = `<section class="swarm-sec" aria-label="CLIs y niveles">
@@ -2373,12 +2450,47 @@ function swarmHTML() {
       : `<p class="swarm-empty">El tablero está vacío. Cuando los agentes arranquen, publicarán aquí contratos, hallazgos, cuotas y merges.</p>`}
   </section>`;
 
-  return `<div class="swarm">${bar}<div class="swarm-grid"><div class="swarm-col">${workersSec}${runnersSec}</div><div class="swarm-col">${boardSec}</div></div></div>`;
+  const dbg = SW?.debug || { stats: { totalEvents: 0, totalErrors: 0, maxLockWaitMs: 0, avgCliGapMs: 0, ops: [], cards: [] }, events: [] };
+  const dbgEvents = (dbg.events || []).slice().reverse().filter((e) => dbgFilter === "all" || (dbgFilter === "err" ? e.ok === false : e.src === dbgFilter));
+  const dbgOpsHTML = (dbg.stats?.ops || []).slice(0, 8).map((o) => `<div class="dbg-row">
+    <span class="op" translate="no">${esc(o.key)}</span>
+    <span>${o.count}x</span>
+    <span>prom ${fmtMs(o.avgMs)}</span>
+    <span class="${o.errors ? "err" : ""}">máx ${fmtMs(o.maxMs)}${o.errors ? " · " + o.errors + " err" : ""}</span>
+  </div>`).join("");
+  const dbgSec = `<section class="swarm-sec" aria-label="Debug y tiempos">
+    <div class="swarm-head">
+      <h2>Debug y tiempos</h2>
+      <span class="swarm-sub">${dbg.stats.totalEvents} eventos${dbg.stats.totalErrors ? " · " + dbg.stats.totalErrors + " errores" : ""}${dbg.stats.maxLockWaitMs ? " · lock máx " + fmtMs(dbg.stats.maxLockWaitMs) : ""}${dbg.stats.avgCliGapMs ? " · pausa media " + fmtMs(dbg.stats.avgCliGapMs) : ""}</span>
+    </div>
+    <div class="dbg-tools">
+      <select id="dbg-filter" aria-label="Filtrar eventos de debug">
+        <option value="all"${dbgFilter === "all" ? " selected" : ""}>Todos</option>
+        <option value="err"${dbgFilter === "err" ? " selected" : ""}>Solo errores</option>
+        <option value="cli"${dbgFilter === "cli" ? " selected" : ""}>CLI</option>
+        <option value="swarm"${dbgFilter === "swarm" ? " selected" : ""}>Colmena</option>
+        <option value="scan"${dbgFilter === "scan" ? " selected" : ""}>Escaneo</option>
+        <option value="http"${dbgFilter === "http" ? " selected" : ""}>HTTP</option>
+      </select>
+      <button class="btn sm" id="dbg-clear" type="button" ${!dbg.stats.totalEvents ? "disabled" : ""}>Limpiar log</button>
+    </div>
+    ${dbgOpsHTML ? `<div class="dbg-table">${dbgOpsHTML}</div>` : ""}
+    ${dbgEvents.length
+      ? `<div class="board-feed">${dbgEvents.map((e) => `<div class="b-entry">
+          <span class="b-ts">${esc(fmtTime(e.ts))}</span>
+          <span class="dbg-ms">${esc(fmtMs(e.ms))}${e.lockWaitMs ? " · lock " + e.lockWaitMs + "ms" : ""}</span>
+          <span class="b-msg"><span class="${e.ok === false ? "dbg-err" : ""}" translate="no">${esc(e.src + ":" + e.op)}</span>${e.card || e.runner ? `<span class="b-who" translate="no">${esc([e.card ? "#" + e.card : "", e.runner || e.meta?.agent].filter(Boolean).join(" · "))}</span>` : ""}${e.args?.length ? `<span class="b-who" translate="no">${esc(e.args.join(" "))}</span>` : ""}${e.error ? `<span class="dbg-err"> ${esc(e.error)}</span>` : ""}</span>
+        </div>`).join("")}</div>`
+      : `<p class="swarm-empty">${dbg.stats.totalEvents ? "Ningún evento coincide con el filtro." : "Sin registros todavía. Cada comando de cli.js, escaneo, guardado o ejecución de colmena se registra en plan/data/debug.jsonl con su duración."}</p>`}
+  </section>`;
+
+  return `<div class="swarm">${bar}<div class="swarm-grid"><div class="swarm-col">${workersSec}${runnersSec}</div><div class="swarm-col">${boardSec}${dbgSec}</div></div></div>`;
 }
 
 main.addEventListener("click", async (e) => {
   if (view !== "colmena") return;
   if (e.target.closest("#sw-retry")) return loadSwarm(true);
+  const tm = e.target.closest("[data-term]"); if (tm) return openTerminal(tm.dataset.term);
   const oc = e.target.closest("[data-open-card]"); if (oc) return openCard(oc.dataset.openCard);
   if (e.target.closest("#sw-scan")) {
     swScanning = true; render();
@@ -2423,6 +2535,13 @@ main.addEventListener("click", async (e) => {
     } catch {}
     return;
   }
+  if (e.target.closest("#dbg-clear")) {
+    try {
+      const r = await fetch("/api/debug", { method: "DELETE" });
+      if (r.ok) { await loadSwarm(false); toast("Log de debug limpiado"); }
+    } catch {}
+    return;
+  }
   const rm = e.target.closest("[data-rm-tier]");
   if (rm && SW?.runners?.tiers) {
     const t = rm.dataset.rmTier, spec = rm.dataset.spec;
@@ -2436,6 +2555,7 @@ main.addEventListener("change", async (e) => {
   if (view !== "colmena") return;
   if (e.target.id === "sw-plan") { swPlan = e.target.value; render(); return; }
   if (e.target.id === "sw-max") { swMax = +e.target.value || 3; return; }
+  if (e.target.id === "dbg-filter") { dbgFilter = e.target.value; render(); return; }
   if (e.target.dataset.assignSpec && SW?.runners?.tiers) {
     const spec = e.target.dataset.assignSpec, dest = e.target.value;
     const tiers = structuredClone(SW.runners.tiers);
@@ -2456,6 +2576,90 @@ main.addEventListener("submit", async (e) => {
   const r = await fetch("/api/swarm/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, msg }) });
   if (r.ok) { SW = await r.json(); updateSwarmBadge(); render(); toast("Publicado en el tablero"); }
 });
+
+/* ---------- Modal de terminal en vivo por agente ---------- */
+let termES = null, termFollow = true, termText = "", termCard = "";
+function setTermState(live, runner, stage) {
+  const st = $("#term-state");
+  st.dataset.live = String(Boolean(live));
+  st.textContent = live ? (stage ? `En vivo · ${stage}` : "En vivo") : "Finalizado";
+  $("#term-sub").textContent = runner ? runner : "";
+}
+function closeTerminal() {
+  if (termES) { termES.close(); termES = null; }
+  termCard = "";
+  if ($("#term-dlg").open) $("#term-dlg").close();
+}
+function openTerminal(cardId) {
+  closeTerminal();
+  termCard = cardId;
+  termFollow = true;
+  termText = "";
+  const c = card(cardId);
+  const w = SW?.state?.workers?.[cardId];
+  $("#term-title").textContent = c ? `#${cardId} · ${c.title}` : `#${cardId}`;
+  $("#term-follow").setAttribute("aria-pressed", "true");
+  $("#term-follow").classList.add("on");
+  setTermState(Boolean(w), w?.runner || "", w?.stage || "");
+  const out = $("#term-out");
+  out.textContent = "Conectando con la salida del agente…";
+  $("#term-dlg").showModal();
+
+  const url = `/api/swarm/logs/${encodeURIComponent(cardId)}/stream`;
+  if (window.EventSource) {
+    const es = new EventSource(url);
+    termES = es;
+    es.addEventListener("init", (ev) => {
+      const d = JSON.parse(ev.data);
+      termText = d.text || "";
+      out.textContent = termText || (d.active ? "El agente aún no imprimió salida. Esperando texto…" : "Este agente no dejó salida en el log.");
+      setTermState(d.active, d.runner || w?.runner || "", d.stage || "");
+      if (termFollow) out.scrollTop = out.scrollHeight;
+    });
+    es.addEventListener("chunk", (ev) => {
+      const d = JSON.parse(ev.data);
+      termText += d.text || "";
+      out.textContent = termText;
+      setTermState(d.active, d.runner || w?.runner || "", d.stage || "");
+      if (termFollow) out.scrollTop = out.scrollHeight;
+    });
+    es.addEventListener("status", (ev) => {
+      const d = JSON.parse(ev.data);
+      setTermState(d.active, d.runner || "", d.stage || "");
+    });
+    es.onerror = () => {
+      if (termCard === cardId && !termText) out.textContent = "Se perdió la conexión con el servidor. Cierra y vuelve a abrir el terminal.";
+    };
+  } else {
+    fetch(`/api/swarm/logs/${encodeURIComponent(cardId)}`, { cache: "no-store" })
+      .then((r) => r.json())
+      .then((d) => {
+        termText = d.text || "";
+        out.textContent = termText || "Sin salida registrada.";
+        setTermState(d.active, d.runner || "", d.stage || "");
+      })
+      .catch(() => { out.textContent = "No se pudo leer el log del agente."; });
+  }
+}
+$("#term-close").onclick = closeTerminal;
+$("#term-dlg").addEventListener("close", () => { if (termES) { termES.close(); termES = null; } termCard = ""; });
+$("#term-dlg").addEventListener("click", (e) => { if (e.target.id === "term-dlg") closeTerminal(); });
+$("#term-follow").onclick = () => {
+  termFollow = !termFollow;
+  $("#term-follow").setAttribute("aria-pressed", String(termFollow));
+  $("#term-follow").classList.toggle("on", termFollow);
+  if (termFollow) { const out = $("#term-out"); out.scrollTop = out.scrollHeight; }
+};
+$("#term-out").addEventListener("scroll", (e) => {
+  const el = e.target;
+  const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 28;
+  if (!atBottom && termFollow) {
+    termFollow = false;
+    $("#term-follow").setAttribute("aria-pressed", "false");
+    $("#term-follow").classList.remove("on");
+  }
+});
+$("#term-copy").onclick = () => copyRef(termText || $("#term-out").textContent);
 
 const fromHash = location.hash.slice(1);
 let saved = null; try { saved = localStorage.getItem(LS + "-view"); } catch {}

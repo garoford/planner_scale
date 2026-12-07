@@ -9,7 +9,7 @@ const {
   LOGS_DIR, WORKTREES_DIR, TIERS,
   readPlan, updatePlan,
   appendBoard, readBoard, activeHolds,
-  writeSwarmState, scopesOverlap,
+  writeSwarmState, scopesOverlap, logDebug,
 } = require("./store");
 const runners = require("./runners");
 
@@ -167,7 +167,11 @@ function spawnRunnerProcess({ cliObj, model, prompt, cwd, logFile, timeoutMs, ac
     const logStream = fs.createWriteStream(logFile, { flags: "a" });
     logStream.write(`\n=== ${new Date().toISOString()} · ${cliObj.id}:${model} ===\n$ ${bin} ${args.map((a) => (a.length > 80 ? a.slice(0, 77) + "..." : a)).join(" ")}\n\n`);
     const started = Date.now();
-    const child = spawn(bin, args, { cwd, stdio: ["ignore", "pipe", "pipe"], env: process.env });
+    const child = spawn(bin, args, {
+      cwd,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, PLANNER_AGENT: `${cliObj.id}:${model}` },
+    });
     activeChildren.add(child);
     let tail = "";
     const onData = (chunk) => {
@@ -293,6 +297,7 @@ async function runSwarm(opts = {}) {
   }
 
   async function integrateWorktree({ card, runner, wtPath, branch }) {
+    const mergeStart = Date.now();
     const w = workers.get(card.id);
     if (w) { w.stage = "integrando"; syncState(true); }
 
@@ -300,13 +305,17 @@ async function runSwarm(opts = {}) {
     await execGit(["add", "-A", "--", ".", ":!plan/data"], wtPath);
     const diff = await execGit(["diff", "--cached", "--quiet"], wtPath);
     if (!diff.ok) {
+      const c0 = Date.now();
       const cm = await execGit(["commit", "-m", `plan(${card.id}): ${card.title}`], wtPath);
+      logDebug({ src: "swarm", op: "commit", card: card.id, runner: runner.spec, ok: cm.ok, ms: Date.now() - c0, ...(cm.ok ? {} : { error: cm.out }) });
       if (!cm.ok) throw new Error(`commit falló: ${cm.out}`);
     }
 
     // Verificación opcional antes de rebase
     if (testCmd) {
+      const t0 = Date.now();
       const t1 = await execShell(testCmd, wtPath);
+      logDebug({ src: "swarm", op: "test_pre", card: card.id, runner: runner.spec, ok: t1.ok, ms: Date.now() - t0, ...(t1.ok ? {} : { error: t1.out.slice(-200) }) });
       if (!t1.ok) {
         appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: `Falló verificación (${testCmd}); rama ${branch} conservada` });
         updatePlan((S) => {
@@ -324,7 +333,9 @@ async function runSwarm(opts = {}) {
     }
 
     // Rebase sobre la rama base actual
+    const rb0 = Date.now();
     let rb = await execGit(["rebase", baseBranch], wtPath);
+    logDebug({ src: "swarm", op: "rebase", card: card.id, runner: runner.spec, ok: rb.ok, ms: Date.now() - rb0, ...(rb.ok ? {} : { error: "conflicto" }) });
     if (!rb.ok) {
       await execGit(["rebase", "--abort"], wtPath);
       // Intento único con un runner de tier alto para resolver el conflicto semántico
@@ -344,6 +355,7 @@ async function runSwarm(opts = {}) {
             timeoutMs: Math.min(timeoutMs, 10 * 60 * 1000),
             activeChildren,
           });
+          logDebug({ src: "swarm", op: "conflict_resolve", card: card.id, runner: resolver.spec, tier: "alto", ok: res.ok, ms: res.durationMs });
           if (res.ok) {
             await execGit(["add", "-A", "--", ".", ":!plan/data"], wtPath);
             const cm = await execGit(["commit", "--no-edit"], wtPath);
@@ -370,7 +382,9 @@ async function runSwarm(opts = {}) {
 
     // Re-test tras rebase si aplica
     if (testCmd) {
+      const t0 = Date.now();
       const t2 = await execShell(testCmd, wtPath);
+      logDebug({ src: "swarm", op: "test_post", card: card.id, runner: runner.spec, ok: t2.ok, ms: Date.now() - t0, ...(t2.ok ? {} : { error: t2.out.slice(-200) }) });
       if (!t2.ok) {
         appendBoard({ kind: "hold", card: card.id, runner: runner.spec, msg: `Tests fallaron tras rebase en ${branch}. Rama conservada.` });
         updatePlan((S) => {
@@ -389,6 +403,7 @@ async function runSwarm(opts = {}) {
     if (+ahead.stdout > 0) {
       const mg = await execGit(["merge", "--ff-only", branch], repoRoot);
       if (!mg.ok) {
+        logDebug({ src: "swarm", op: "merge", card: card.id, runner: runner.spec, ok: false, ms: Date.now() - mergeStart, error: mg.out });
         appendBoard({ kind: "hold", card: card.id, runner: runner.spec, msg: `No se pudo integrar ${branch} en ${baseBranch}: ${mg.out}` });
         updatePlan((S) => {
           const c = S.cards.find((x) => x.id === card.id);
@@ -414,6 +429,7 @@ async function runSwarm(opts = {}) {
       }
     });
     stats.completed++;
+    logDebug({ src: "swarm", op: "merge", card: card.id, runner: runner.spec, tier: card.tier || "medio", ok: true, ms: Date.now() - mergeStart });
     appendBoard({ kind: "merge", card: card.id, runner: runner.spec, msg: `Integrada en ${baseBranch} (${card.title})` });
     log(`✓ [${card.id}] integrada por ${runner.spec}`);
   }
@@ -445,8 +461,10 @@ async function runSwarm(opts = {}) {
         }
       });
 
+      const wt0 = Date.now();
       const wt = await prepareWorktree(repoRoot, card.id);
       wtPath = wt.wtPath; branch = wt.branch;
+      logDebug({ src: "swarm", op: "worktree_create", card: card.id, runner: runner.spec, ok: true, ms: Date.now() - wt0 });
 
       const { plan } = readPlan();
       const prompt = buildWorkerPrompt({
@@ -468,6 +486,18 @@ async function runSwarm(opts = {}) {
         activeChildren,
       });
 
+      const isQuota = !res.ok && runners.isQuotaError(res.tail, res.code);
+      logDebug({
+        src: "swarm",
+        op: "worker_run",
+        card: card.id,
+        runner: runner.spec,
+        tier: card.tier || "medio",
+        ok: res.ok,
+        ms: res.durationMs,
+        ...(res.ok ? {} : { error: res.timedOut ? "timeout" : isQuota ? "quota" : `exit ${res.code}` }),
+        meta: { code: res.code, timedOut: res.timedOut, quota: isQuota },
+      });
       runners.markRunResult(runner.spec, { ok: res.ok, durationMs: res.durationMs });
 
       if (stopping) {
@@ -581,6 +611,7 @@ async function runSwarm(opts = {}) {
     process.removeListener("SIGINT", onStop);
     process.removeListener("SIGTERM", onStop);
     syncState(false);
+    logDebug({ src: "swarm", op: "swarm_total", ok: stats.failed === 0, ms: Date.now() - Date.parse(startedAt), meta: { ...stats, maxParallel, baseBranch } });
     appendBoard({ kind: "info", agent: "swarm", msg: `Colmena finalizada (${stats.completed} completadas, ${stats.merges} integradas, ${stats.failed} fallidas, ${stats.retried} reintentos)` });
   }
 

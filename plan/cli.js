@@ -33,10 +33,38 @@ const path = require("path");
 const { FILES, FILE_TYPES, MAX_FILE, fileName } = require("./files");
 const {
   TIERS, BOARD_KINDS,
-  withLock, readPlan, writePlanAtomic,
+  withLock, getLastLockWaitMs, readPlan, writePlanAtomic,
   appendBoard, readBoard, activeHolds, hasCycle,
+  logDebug, readDebug, clearDebug, summarizeDebug,
 } = require("./store");
 const runners = require("./runners");
+
+const CLI_START = Date.now();
+const RAW_ARGV = process.argv.slice(2);
+let _dbgLogged = false;
+function extractCardRef(arr) {
+  for (let i = 0; i < arr.length; i++) {
+    if (arr[i] === "--tarjeta" && arr[i + 1]) return arr[i + 1];
+    if (/^c\d+$/i.test(arr[i])) return arr[i];
+  }
+  return "";
+}
+function recordCli(ok, error = "", extra = {}) {
+  if (_dbgLogged || cmd === "debug") return;
+  _dbgLogged = true;
+  const compactArgs = RAW_ARGV.slice(1).map((a) => (a.length > 80 ? a.slice(0, 77) + "…" : a)).slice(0, 8);
+  logDebug({
+    src: "cli",
+    op: cmd,
+    ok,
+    ms: Date.now() - CLI_START,
+    lockWaitMs: getLastLockWaitMs(),
+    card: extra.card || extractCardRef(RAW_ARGV),
+    ...(compactArgs.length ? { args: compactArgs } : {}),
+    ...(error ? { error } : {}),
+    ...(process.env.PLANNER_AGENT ? { meta: { agent: process.env.PLANNER_AGENT } } : {}),
+  });
+}
 
 const filesOf = (c) => c.files || [];
 const filePath = (f) => path.join(FILES, f.file);
@@ -46,7 +74,7 @@ const orphans = (S) => {
 };
 
 const today = () => new Date().toISOString().slice(0, 10);
-const die = (m) => { console.error("✗ " + m); process.exit(1); };
+const die = (m) => { const e = new Error(m); e._cli = true; throw e; };
 const norm = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
 const findIn = (arr, q) => arr.find((x) => x.id === q) || arr.find((x) => norm(x.name).startsWith(norm(q)));
 const slug = (s) => s.toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "plan";
@@ -216,6 +244,65 @@ async function handleSwarmCommands() {
     await runCli(args);
     return true;
   }
+  if (cmd === "debug") {
+    if (args.includes("--limpiar") || args.includes("--clear")) {
+      clearDebug();
+      console.log("✓ Log de debug limpiado (plan/data/debug.jsonl)");
+      return true;
+    }
+    const fmtMs = (ms) => (ms >= 60000 ? (ms / 60000).toFixed(1) + "m" : ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : ms + "ms");
+    const limit = +(flag("limit") || 40);
+    const cardId = flag("tarjeta") || "";
+    const op = flag("op") || flag("cmd") || "";
+    const src = flag("src") || "";
+    const onlyErrors = args.includes("--errores") || args.includes("--errors");
+    const showStats = args.includes("--stats") || (!onlyErrors && !cardId && !op && !src && !args.includes("--raw"));
+    const all = readDebug({ limit: 0, card: cardId, op, src, onlyErrors });
+    if (!all.length) {
+      console.log("Log de debug vacío (plan/data/debug.jsonl).");
+      return true;
+    }
+    if (showStats) {
+      const st = summarizeDebug(all);
+      console.log(`# Debug y tiempos · ${st.totalEvents} eventos · ${st.totalErrors} errores · lock máx ${fmtMs(st.maxLockWaitMs)}${st.avgCliGapMs ? " · pausa media entre comandos " + fmtMs(st.avgCliGapMs) : ""}`);
+      if (st.ops.length) {
+        console.log("\n## Por operación (ordenado por tiempo total)");
+        for (const o of st.ops.slice(0, 15)) {
+          console.log(`  - ${o.key.padEnd(22)} ${String(o.count).padStart(4)}x · total ${fmtMs(o.totalMs).padStart(7)} · prom ${fmtMs(o.avgMs).padStart(6)} · p95 ${fmtMs(o.p95Ms).padStart(6)} · máx ${fmtMs(o.maxMs).padStart(6)}${o.errors ? ` · ${o.errors} err` : ""}`);
+        }
+      }
+      if (st.cards.length) {
+        console.log("\n## Por tarjeta");
+        for (const c of st.cards.slice(0, 15)) {
+          console.log(`  - [${c.card}] ${c.events} eventos · reloj ${fmtMs(c.wallMs)} · worker ${fmtMs(c.workerMs)} · merge ${fmtMs(c.mergeMs)}${c.errors ? ` · ${c.errors} err` : ""}`);
+        }
+      }
+      if (st.runners.length) {
+        console.log("\n## Por runner");
+        for (const r of st.runners) {
+          console.log(`  - ${r.runner}: ${r.runs} ejecuciones · prom ${fmtMs(r.avgMs)} · total ${fmtMs(r.totalMs)}${r.quotaErrors ? ` · ${r.quotaErrors} sin cuota` : ""}${r.errors ? ` · ${r.errors} err` : ""}`);
+        }
+      }
+      if (st.recentErrors.length) {
+        console.log("\n## Últimos errores");
+        for (const e of st.recentErrors) {
+          console.log(`  - ${e.ts.slice(11, 19)} [${e.src}:${e.op}]${e.card ? " " + e.card : ""} (${fmtMs(e.ms)}) ${e.error || "error"}`);
+        }
+      }
+      if (args.includes("--stats")) return true;
+      console.log("");
+    }
+    const tail = limit > 0 ? all.slice(-limit) : all;
+    console.log(`# Eventos recientes (${tail.length}/${all.length})`);
+    for (const e of tail) {
+      const who = [e.card, e.runner].filter(Boolean).join(" · ");
+      const lock = e.lockWaitMs ? ` lock:${e.lockWaitMs}ms` : "";
+      const err = e.ok === false ? ` ✗ ${e.error || "error"}` : "";
+      const argStr = e.args?.length ? ` [${e.args.join(" ")}]` : "";
+      console.log(`  - ${e.ts.slice(11, 19)} ${e.ok === false ? "ERR" : "OK "} ${fmtMs(e.ms).padStart(7)}${lock} ${e.src}:${e.op}${who ? ` (${who})` : ""}${argStr}${err}`);
+    }
+    return true;
+  }
   return false;
 }
 
@@ -226,11 +313,12 @@ function writeAndWarn(S) {
 }
 
 (async () => {
-  if (await handleSwarmCommands()) return;
+  if (await handleSwarmCommands()) { recordCli(true); return; }
 
   const isReadOnly = ["resumen", "ver", "validar"].includes(cmd);
   const run = isReadOnly ? (fn) => fn() : (fn) => withLock(fn);
 
+  let createdCardId = "";
   run(() => {
     const loaded = readPlan();
     if (!loaded) die("falta plan/data/plan.json");
@@ -340,6 +428,7 @@ function writeAndWarn(S) {
           ...(scope.length ? { scope } : {}),
         };
         S.cards.push(c);
+        createdCardId = c.id;
         if (fl) (S.flows.find((f) => f.id === fl) || die(`flujo "${fl}" no existe`)).cards.push(c.id);
         writeAndWarn(S); console.log(`✓ creada [${c.id}] ${title} → ${colName(S, c.col)} · ${phaseName(S, c.phase)}`);
         break;
@@ -422,7 +511,12 @@ function writeAndWarn(S) {
         console.error("✗ Problemas:\n  - " + p.join("\n  - ")); process.exit(1);
       }
       default:
-        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, runners, tier, cooldown, ready, board, post, hold, unhold, swarm`);
+        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, runners, tier, cooldown, ready, board, post, hold, unhold, swarm, debug`);
     }
   });
-})().catch((e) => die(e.message));
+  recordCli(true, "", createdCardId ? { card: createdCardId } : {});
+})().catch((e) => {
+  recordCli(false, e.message || String(e));
+  console.error("✗ " + (e.message || e));
+  process.exit(1);
+});
