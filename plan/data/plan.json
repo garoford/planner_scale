@@ -1,0 +1,43 @@
+{
+  "version": 2,
+  "project": "",
+  "columns": [
+    {
+      "id": "ideas",
+      "name": "Ideas"
+    },
+    {
+      "id": "definir",
+      "name": "Por definir"
+    },
+    {
+      "id": "listo",
+      "name": "Listo para construir"
+    },
+    {
+      "id": "curso",
+      "name": "En curso"
+    },
+    {
+      "id": "hecho",
+      "name": "Hecho"
+    }
+  ],
+  "areas": [],
+  "cards": [],
+  "updated": "2026-12-07T15:35:28.044Z",
+  "phases": [],
+  "flows": [],
+  "guide": [
+    "Por definir: solo lo que espera una decisión del usuario, con «Falta decidir: …» en las notas. Lo decidido va a Listo para construir.",
+    "Lo que el usuario decide se registra en Decisiones.",
+    "El orden de construcción lo da la fase, no la columna."
+  ],
+  "decisions": [],
+  "plans": [
+    {
+      "id": "plan-1",
+      "name": "Plan 1"
+    }
+  ]
+}
