@@ -4177,6 +4177,7 @@ async function sendChatMessage() {
   if (!clis.length) return;
   const inp = $("#chat-input"), text = inp.value.trim();
   if (!text && !pendingFiles.length) return;
+  if (micActive) stopMic();
   let cur = activeAgent();
   if (!cur && dockTab === "consult") {
     const rawModel = $("#chat-model")?.value || "";
@@ -4218,7 +4219,9 @@ async function sendChatMessage() {
 /* Dictado por voz (Web Speech API nativa del navegador) */
 function stopMic() {
   micActive = false;
-  if (micRec) { try { micRec.stop(); } catch {} micRec = null; }
+  const rec = micRec;
+  micRec = null;
+  if (rec) { try { rec.stop(); } catch {} }
   $("#chat-mic").label = "Dictar con micrófono";
   $("#chat-mic").classList.remove("mic-on");
   $("#chat-input").classList.remove("rec");
@@ -4229,12 +4232,13 @@ function toggleMic() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) { toast("Tu navegador no soporta dictado por voz (usa Chrome o Edge)."); return; }
   const rec = new SR();
-  rec.lang = navigator.language || "es-PE";
+  rec.lang = "es-PE";
   rec.continuous = true;
   rec.interimResults = true;
   micBase = $("#chat-input").value;
   if (micBase && !/\s$/.test(micBase)) micBase += " ";
   rec.onresult = (ev) => {
+    if (micRec !== rec) return;
     let spoken = "";
     for (let i = 0; i < ev.results.length; i++) spoken += ev.results[i][0].transcript;
     const inp = $("#chat-input");
@@ -4242,11 +4246,12 @@ function toggleMic() {
     fit(inp);
   };
   rec.onerror = (ev) => {
+    if (micRec !== rec) return;
     if (ev.error === "not-allowed") toast("Permiso de micrófono denegado.");
     else if (ev.error !== "no-speech") toast("Error de micrófono: " + ev.error);
     stopMic();
   };
-  rec.onend = () => { if (micActive) stopMic(); };
+  rec.onend = () => { if (micRec === rec) stopMic(); };
   try {
     rec.start();
     micRec = rec; micActive = true;
