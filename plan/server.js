@@ -149,6 +149,17 @@ http
   .createServer(async (req, res) => {
     const url = req.url.split("?")[0];
 
+    if (url === "/api/addons/rc" || url === "/api/addons/rc/environments")
+      return require("./addons/rc")(req, res, { send, readBody, PORT });
+    if (url === "/addons/rc-local.js" || url === "/addons/settings.js" || url === "/addons/settings.css") {
+      const type = url.endsWith(".css") ? "text/css" : "text/javascript";
+      return fs.readFile(path.join(ROOT, url), (err, buf) =>
+        err ? send(res, 404, "No encontrado") : send(res, 200, buf, type + "; charset=utf-8"));
+    }
+
+    if (url === "/api/instance" && req.method === "GET")
+      return send(res, 200, crypto.createHash("sha256").update(ROOT).digest("hex"));
+
     if (url === "/api/plan" && req.method === "GET") {
       upgradeFile();
       const txt = readPlanRaw();
@@ -518,4 +529,7 @@ http
 
     send(res, 404, "No encontrado");
   })
-  .listen(PORT, () => console.log(`Planner → http://localhost:${PORT}`));
+  .listen(PORT, process.argv.includes("--local") ? "127.0.0.1" : undefined, () => {
+    console.log(`Planner → http://localhost:${PORT}`);
+    if (process.send) process.send("ready");
+  });

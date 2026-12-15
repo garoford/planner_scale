@@ -1485,6 +1485,7 @@ sl-select sl-divider { --color: var(--line); margin: 4px 0; }
 .check sl-checkbox::part(control) { border-radius: 4px; }
 .check sl-checkbox::part(label) { padding: 0; }
 </style>
+<link rel="stylesheet" href="/addons/settings.css">
 </head>
 <body>
 <aside class="side" id="side" aria-label="Proyecto">
@@ -1501,6 +1502,14 @@ sl-select sl-divider { --color: var(--line); margin: 4px 0; }
       <sl-tooltip content="Nuevo plan" placement="right" hoist><sl-icon-button class="side-ib" id="plan-btn" library="app" name="plus" label="Nuevo plan"></sl-icon-button></sl-tooltip>
     </div>
     <div class="side-list" id="plan-nav" role="list" aria-labelledby="plans-lbl"></div>
+  </div>
+  <div class="side-settings">
+    <button type="button" class="tab" id="rc-open" aria-haspopup="dialog" hidden>
+      <svg class="i" aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8m-4-4v4M7 9l2 2-2 2m5 0h4"/></svg>Entornos locales
+    </button>
+    <button type="button" class="tab" id="settings-open" aria-haspopup="dialog">
+      <svg class="i" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2"/><circle cx="15" cy="17" r="2"/></svg>Configuración
+    </button>
   </div>
   <div class="side-foot">
     <div class="status" id="status" data-s="ok" title="Guardado en plan/data/plan.json">Guardado</div>
@@ -2300,7 +2309,7 @@ function decisionsHTML() {
 }
 function render() { const st = motionBefore(); renderView(); motionAfter(st); }
 function renderView() {
-  document.querySelectorAll(".tab").forEach((t) => (t.dataset.view === view ? t.setAttribute("aria-current", "page") : t.removeAttribute("aria-current")));
+  document.querySelectorAll(".tabs .tab[data-view]").forEach((t) => (t.dataset.view === view ? t.setAttribute("aria-current", "page") : t.removeAttribute("aria-current")));
   // Título: en el tablero, el nombre del plan; Roadmap y Flujos son de todo el proyecto
   renderPlans();
   $("#page-title").textContent = view === "board" ? plan(curPlan()).name : { roadmap: "Roadmap", flujos: "Flujos", colmena: "Colmena" }[view];
@@ -4441,5 +4450,39 @@ let saved = null; try { saved = localStorage.getItem(LS + "-view"); } catch {}
 view = fromHash === "recursos" ? "roadmap" : VIEWS.includes(fromHash) ? fromHash : VIEWS.includes(saved) ? saved : "board";
 load().then(() => { renderFilters(); render(); listen(); loadSwarm(false); });
 </script>
+<dialog class="ask settings-dialog" id="settings-dialog" aria-label="Configuración">
+  <div class="settings-grid">
+    <nav aria-label="Configuración">
+      <h2>Configuración</h2>
+      <button class="tab" data-prefs="general">General</button>
+      <button class="tab" data-prefs="addons" aria-current="page">Complementos</button>
+    </nav>
+    <section>
+      <div class="prefs-head"><h2 id="prefs-title">Complementos</h2><button class="btn ghost icon" data-dismiss aria-label="Cerrar">×</button></div>
+      <div id="prefs-general" hidden>
+        <label class="prefs-row">Tema<select id="prefs-theme" class="inp"><option value="">Sistema</option><option value="light">Claro</option><option value="dark">Oscuro</option></select></label>
+      </div>
+      <div id="prefs-addons"></div>
+    </section>
+  </div>
+</dialog>
+<dialog class="ask settings-dialog" id="rc-dialog" aria-labelledby="rc-title">
+  <section>
+    <div class="prefs-head"><h2 id="rc-title">Entornos locales</h2>
+      <button class="btn ghost sm" id="rc-refresh">Actualizar</button>
+      <button class="btn ghost icon" data-dismiss aria-label="Cerrar">×</button>
+    </div>
+    <div id="rc-status" role="status"></div>
+    <form id="rc-auth" hidden>
+      <span>Ejecuta en la terminal del proyecto</span>
+      <div class="env-actions"><code>node plan/addons/pair.js</code><button type="button" class="btn sm ghost" id="rc-copy">Copiar</button></div>
+      <input type="text" placeholder="Código de un solo uso" class="inp" aria-label="Código de un solo uso" autocomplete="one-time-code" spellcheck="false" required>
+      <button class="btn primary">Vincular durante 30 días</button>
+    </form>
+    <div id="rc-summary" hidden><span></span><label>Mostrar todo <input id="rc-all" class="addon-toggle" type="checkbox" role="switch"></label></div>
+    <div id="rc-list"></div>
+  </section>
+</dialog>
+<script type="module" src="/addons/settings.js"></script>
 </body>
 </html>

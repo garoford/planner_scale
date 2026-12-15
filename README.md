@@ -1,37 +1,115 @@
-# planner_scale
+<div align="center">
 
-Planificador visual para cualquier proyecto: tablero, roadmap, decisiones y flujos (Mermaid), en una página sin
-build y un `plan.json` que tú y tu agente de IA (Claude Code, Codex, Gemini, opencode…) editan a la vez.
-Solo necesita Node.
+# Planner Scale
 
-## Instalar en un proyecto
+**Un tablero compartido entre tú y tus agentes de programación.**
 
-Desde la raíz del proyecto:
+[Instalación](#instalación) · [Vistas](#vistas) · [Agentes](#agentes) · [Remote Control](#remote-control) · [Terminal](#terminal)
+
+</div>
+
+![Tablero de reservas con doce tarjetas organizadas en cinco columnas y una conversación sobre el lanzamiento](docs/planner.png)
+
+Planner vive en la carpeta `plan/` de tu proyecto. Puedes mover una tarjeta en el navegador, pedirle a un agente que la desarrolle y seguir el avance desde el mismo tablero. La interfaz y la terminal comparten `plan/data/plan.json`.
+
+## Instalación
+
+Necesitas **Node.js 18 o posterior**, `curl`, `tar` y una terminal compatible con `sh`. Ejecuta este comando desde la raíz del proyecto.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/garoford/planner_scale/main/install.sh | sh
 ```
 
-Crea `plan/` y añade una línea al `AGENTS.md` / `CLAUDE.md` / `GEMINI.md` del proyecto para que el agente lea
-`plan/AGENTS.md` (si no hay ninguno, crea `AGENTS.md` y `CLAUDE.md`). Además hace un barrido bruto único de los
-CLIs de agentes y modelos instalados en tu máquina (`plan/data/runners.json`, ignorado por git) para no perder
-tiempo escaneando en cada orquestación. Volver a ejecutarlo actualiza el planner y conserva tu `plan.json`,
-`runners.json` y `board.jsonl`.
+El instalador copia Planner, detecta los agentes disponibles y arranca el servidor en segundo plano. Abre **la última URL que aparece en la terminal**. Si el puerto 5171 está ocupado, Planner busca el siguiente disponible.
 
-Abrir: `node plan/server.js` → http://localhost:5171
+```text
+  Planner  /  estudio-norte
 
-## Ejecución en colmena (multi-agente)
-- Clasifica tus modelos detectados una sola vez en `alto`, `medio` y `bajo` (lo hace tu agente orquestador en su
-  primera ejecución o tú desde la vista **Colmena** / `node plan/cli.js tier <nivel> <cli:modelo>…`).
-- Asigna `--tier`, `--deps` y `--scope` (rutas exclusivas por tarjeta) y lanza `node plan/cli.js swarm` (o desde
-  la pestaña **Colmena** en la web).
-- Cada tarjeta corre en su propio `git worktree` aislado, comparte contratos y `HOLD`s en `plan/data/board.jsonl`,
-  salta automáticamente a otro CLI si uno agota cuota y se integra a la rama principal con un integrador único.
+  1/5  Comprobar el entorno
+  2/5  Obtener Planner
+  3/5  Instalar en ./plan
+  4/5  Configurar agentes
+  5/5  Iniciar Planner
 
-## Este repo
-- `plan/`: el producto. Es lo único que se instala.
-- `install.sh`: el instalador.
-- `ejemplos/`: formas de trabajar opcionales (p. ej. repartir tarjetas entre modelos). Se copian a mano al
-  `AGENTS.md` de un proyecto si se quieren.
-- `.claude/`, `skills-lock.json`, `AGENTS.md`: el taller para desarrollar el planner (skills de diseño
-  `antislop`). No se instalan.
+  Historial de este proyecto
+  ● http://localhost:5171   En ejecución · PID 28461
+  Registro en plan/data/logs/server.log
+```
+
+> [!TIP]
+> Para volver a abrir Planner después de reiniciar el equipo, ejecuta `node plan/start.js`. Si ya está en marcha, verás su dirección sin iniciar otro proceso.
+
+<details>
+<summary><strong>Actualizar, elegir puerto o instalar sin iniciar el servidor</strong></summary>
+
+Vuelve a ejecutar el comando de instalación para actualizar. Se conservan el plan, las conversaciones, los adjuntos y el historial. Si el servidor ya estaba activo, reinícialo para cargar los cambios de servidor.
+
+También puedes elegir el puerto inicial al instalar.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/garoford/planner_scale/main/install.sh | PLANNER_PORT=5200 sh
+```
+
+| Variable | Efecto |
+| --- | --- |
+| `PLANNER_NO_START=1` | Instala sin iniciar el servidor. |
+| `PLANNER_NO_SCAN=1` | Omite la detección de agentes. |
+| `PLANNER_REF=main` | Elige la rama o etiqueta que se descarga. |
+| `NO_COLOR=1` | Desactiva el color en la terminal. |
+
+El instalador añade una referencia a `plan/AGENTS.md` en los archivos de instrucciones existentes (`AGENTS.md`, `CLAUDE.md` y `GEMINI.md`). Si no existe ninguno, crea los dos primeros.
+
+</details>
+
+## Vistas
+
+| Vista | Qué puedes hacer |
+| --- | --- |
+| **Planes** | Separar frentes de trabajo, ordenar tarjetas por estado y filtrar por área. |
+| **Roadmap** | Agrupar entregas por fases y consultar decisiones pendientes. |
+| **Flujos** | Editar diagramas Mermaid y vincularlos a las tarjetas. |
+| **Colmena** | Asignar modelos, supervisar ejecutores y revisar el registro de trabajo. |
+
+## Agentes
+
+En **General** puedes abrir conversaciones independientes para revisar ideas o modificar el plan. En **Orquestación** cada colmena reúne un cerebro y sus ejecutores.
+
+Para repartir tareas, clasifica los modelos disponibles en los niveles alto, medio y bajo desde **Colmena**. Define dependencias y rutas exclusivas por tarjeta. Los ejecutores trabajan en copias aisladas de Git y comparten el registro de coordinación de `plan/data/board.jsonl`.
+
+## Remote Control
+
+Cuando Planner detecta Remote Control en la máquina, activa **RC Entornos locales**. Puedes apagarlo en **Configuración → Complementos**. Desde **Entornos locales** puedes consultar servicios, abrir enlaces y gestionar publicaciones y túneles.
+
+Si Planner solicita vincular el navegador, genera el código en la carpeta del proyecto.
+
+```sh
+node plan/addons/pair.js
+```
+
+El código es de un solo uso y caduca en cinco minutos. El navegador recuerda el acceso durante 30 días.
+
+> [!IMPORTANT]
+> El inicio automático escucha en la interfaz local. Publicar Planner mediante un túnel puede exponer tu proyecto y sus agentes a terceros. La vinculación del complemento protege la gestión de entornos, no el resto de Planner.
+
+## Terminal
+
+```sh
+node plan/cli.js                              # Consultar el tablero
+node plan/cli.js nueva "Revisar reservas" --col ideas
+node plan/cli.js validar                      # Verificar el plan
+node plan/start.js                            # Consultar la URL o arrancar Planner
+```
+
+El instalador muestra los tres arranques anteriores y el actual. El historial completo queda en `plan/data/logs/install.jsonl`. Para detener el proceso iniciado en segundo plano, usa `kill PID` con el número de ese arranque.
+
+## Desarrollo
+
+El producto está en [plan/](plan/). El [instalador](install.sh) copia esa carpeta al proyecto de destino. Los [ejemplos](ejemplos/) y las herramientas de diseño se quedan en este repositorio.
+
+Puedes probar el instalador desde una copia local en una carpeta temporal.
+
+```sh
+repo="$PWD"
+cd "$(mktemp -d)"
+PLANNER_SRC="$repo" sh "$repo/install.sh"
+```

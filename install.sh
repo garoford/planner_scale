@@ -10,36 +10,52 @@ REF="${PLANNER_REF:-main}"
 DEST="plan"
 LINE='La planificación del proyecto vive en `plan/` (tablero, roadmap, decisiones y flujos). Al empezar una sesión ejecuta `node plan/cli.js` y lee `plan/AGENTS.md`: si el plan está vacío, empieza a planificar con el usuario.'
 
-command -v node >/dev/null 2>&1 || echo "Aviso: el planificador necesita Node.js (no se encontró 'node')." >&2
+accent="" reset=""
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+  accent=$(printf '\033[1;36m')
+  reset=$(printf '\033[0m')
+fi
+step() { printf '\n  %s%s/5%s  %s\n' "$accent" "$1" "$reset" "$2"; }
+note() { printf '       %s\n' "$1"; }
+fail() { printf '\n  Error · %s\n' "$1" >&2; exit 1; }
 
+printf '\n  %sPlanner%s  /  %s\n' "$accent" "$reset" "${PWD##*/}"
+step 1 "Comprobar el entorno"
+command -v node >/dev/null 2>&1 || fail "Instala Node.js 18 o posterior y vuelve a ejecutar el instalador."
+node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)' || fail "Se necesita Node.js 18 o posterior."
+note "Node.js $(node -v) · $PWD"
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT INT TERM
-
+trap 'rm -rf "$tmp"' EXIT
+trap 'exit 1' INT TERM
+step 2 "Obtener Planner"
 if [ -n "${PLANNER_SRC:-}" ]; then
   src="$PLANNER_SRC/plan"
+  note "$src"
 else
-  curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$REF" | tar -xz -C "$tmp"
+  note "GitHub · $REPO · $REF"
+  curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$REF" -o "$tmp/source.tgz" || fail "No se pudo descargar Planner."
+  tar -xzf "$tmp/source.tgz" -C "$tmp" || fail "No se pudo extraer la descarga."
   src=$(find "$tmp" -mindepth 2 -maxdepth 2 -type d -name plan | head -n 1)
 fi
-[ -n "$src" ] && [ -f "$src/index.html" ] || { echo "Error: no se encontró plan/ en la descarga." >&2; exit 1; }
-
+[ -n "$src" ] && [ -f "$src/index.html" ] && [ -f "$src/server.js" ] && [ -f "$src/data/plan.json" ] || fail "La descarga no contiene un Planner completo."
+[ ! -L "$DEST" ] || fail "plan/ es un enlace simbólico. Elige una carpeta de proyecto."
 if [ -d "$DEST" ]; then
-  action="actualizado"
-  for keep in plan.json runners.json board.jsonl chats.json; do
-    [ -f "$DEST/data/$keep" ] && cp "$DEST/data/$keep" "$tmp/$keep.keep"
-  done
+  [ "$(cd "$src" && pwd -P)" != "$(cd "$DEST" && pwd -P)" ] || fail "Elige otro proyecto como destino."
+  step 3 "Actualizar ./plan"
 else
-  action="instalado"
+  step 3 "Instalar en ./plan"
 fi
-
-mkdir -p "$DEST"
-cp -R "$src/." "$DEST/"
-for keep in runners.json board.jsonl chats.json; do
-  [ -f "$tmp/$keep.keep" ] && cp "$tmp/$keep.keep" "$DEST/data/$keep"
+mkdir -p "$DEST/data"
+# Los datos de ejecución pertenecen al proyecto de destino, incluso con PLANNER_SRC.
+for file in "$src"/* "$src"/.[!.]*; do
+  [ -e "$file" ] || continue
+  [ "${file##*/}" = data ] || cp -R "$file" "$DEST/"
 done
-if [ -f "$tmp/plan.json.keep" ]; then
-  cp "$tmp/plan.json.keep" "$DEST/data/plan.json"
-elif command -v node >/dev/null 2>&1; then
+if [ -f "$DEST/data/plan.json" ]; then
+  note "Se conserva el plan y su historial."
+else
+  cp "$src/data/plan.json" "$DEST/data/plan.json"
+  note "Nuevo plan para ${PWD##*/}"
   # Plan nuevo: lleva el nombre de la carpeta del proyecto (se cambia luego en la página)
   PROJECT_NAME=$(basename "$PWD") node -e '
     const fs = require("fs"), f = process.argv[1], p = JSON.parse(fs.readFileSync(f, "utf8"));
@@ -47,9 +63,16 @@ elif command -v node >/dev/null 2>&1; then
   ' "$DEST/data/plan.json"
 fi
 
-# Barrido bruto de CLIs de agentes y modelos disponibles en esta máquina (sin clasificar tiers).
-if command -v node >/dev/null 2>&1 && [ -f "$DEST/runners.js" ] && [ -z "${PLANNER_NO_SCAN:-}" ]; then
-  node "$DEST/runners.js" scan --quiet || true
+step 4 "Configurar agentes"
+if [ -f "$DEST/runners.js" ] && [ -z "${PLANNER_NO_SCAN:-}" ]; then
+  note "Buscando CLIs y modelos…"
+  if summary=$(node "$DEST/runners.js" scan --quiet); then
+    note "${summary:-Detección completada.}"
+  else
+    note "No se completó la detección. Puedes repetirla desde el chat."
+  fi
+else
+  note "Detección de CLIs omitida."
 fi
 
 # Contexto: que el agente del proyecto sepa que plan/ existe.
@@ -66,6 +89,12 @@ if [ -z "$linked" ]; then
   linked=" AGENTS.md CLAUDE.md (nuevos)"
 fi
 
-echo "Planificador $action en ./$DEST"
-echo "Contexto enlazado en:$linked"
-echo "Abrir: node $DEST/server.js  →  http://localhost:5171"
+note "Contexto enlazado en:$linked"
+step 5 "Iniciar Planner"
+if [ -n "${PLANNER_NO_START:-}" ]; then
+  note "Inicio manual con node plan/server.js --local"
+elif [ -f "$src/start.js" ]; then
+  node "$DEST/start.js"
+else
+  note "Esta versión requiere inicio manual con node plan/server.js"
+fi
