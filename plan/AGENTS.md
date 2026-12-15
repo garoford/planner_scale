@@ -13,7 +13,7 @@ desde la raíz del proyecto.
 - `runners.js` + `swarm.js`: barrido de CLIs y ejecución paralela en git worktrees.
 - `server.js` + `index.html`: la página, `node plan/server.js` → http://localhost:5171 (`PORT` para cambiarlo).
   Se actualiza sola cuando cambia `plan.json` o el estado de la colmena.
-- `vendor/mermaid.min.js`: no lo toques.
+- `vendor/mermaid.min.js` y `vendor/gsap/` (animaciones de la página): no los toques.
 
 ## CLI (`node plan/cli.js …`)
 - Sin argumentos: resumen de todo. Úsalo en vez de leer el JSON. `--plan <id>`: solo el tablero de ese plan.

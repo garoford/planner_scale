@@ -4,5 +4,7 @@ data/runners.json
 data/swarm.json
 data/debug.jsonl
 data/debug.prev.jsonl
+data/chats.json
+data/chat-files/
 data/logs/
 data/.worktrees/

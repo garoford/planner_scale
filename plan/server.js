@@ -17,6 +17,7 @@ const {
   logDebug, readDebug, clearDebug, summarizeDebug,
 } = require("./store");
 const runners = require("./runners");
+const chat = require("./chat");
 
 const PORT = Number(process.env.PORT) || 5171;
 const ROOT = __dirname;
@@ -63,22 +64,24 @@ fs.watch(DATA_DIR, (_, file) => {
   if (!f || f.startsWith("plan.json")) {
     clearTimeout(watchPlanT); watchPlanT = setTimeout(broadcastPlan, 60);
   }
-  if (!f || f.startsWith("runners.json") || f.startsWith("board.jsonl") || f.startsWith("swarm.json") || f.startsWith("debug.jsonl")) {
+  if (!f || f.startsWith("runners.json") || f.startsWith("board.jsonl") || f.startsWith("swarm.json") || f.startsWith("debug.jsonl") || f.startsWith("chats.json")) {
     clearTimeout(watchSwarmT); watchSwarmT = setTimeout(broadcastSwarm, 80);
   }
 });
+chat.onChange(() => { clearTimeout(watchSwarmT); watchSwarmT = setTimeout(broadcastSwarm, 60); });
 setInterval(() => { for (const res of clients) res.write(": ping\n\n"); }, 25000);
 
 const MAX_LOG_TAIL = 256 * 1024;
 const stripAnsi = (s) => String(s || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
 
-function listLogs() {
+function listLogs(hiveId = "") {
+  const dir = path.join(LOGS_DIR, hiveId);
   try {
-    return fs.readdirSync(LOGS_DIR)
+    return fs.readdirSync(dir)
       .filter((f) => f.endsWith(".log") && !f.endsWith("-conflict.log"))
       .map((f) => {
-        const st = fs.statSync(path.join(LOGS_DIR, f));
-        return { cardId: f.slice(0, -4), size: st.size, updatedAt: st.mtime.toISOString() };
+        const st = fs.statSync(path.join(dir, f));
+        return { hiveId, cardId: f.slice(0, -4), size: st.size, updatedAt: st.mtime.toISOString() };
       })
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .slice(0, 30);
@@ -105,7 +108,21 @@ function readLogRange(file, offset = 0) {
   }
 }
 
+function chatsPayload() {
+  const store = chat.readChats();
+  const st = readSwarmState();
+  const hives = store.agents.filter(a => a.role === "brain").map(a => {
+    const running = Boolean(st.running && st.hiveId === a.hiveId);
+    const executors = running ? Object.values(st.workers || {}) : [];
+    const active = new Set(executors.map(w => w.cardId));
+    const recent = listLogs(a.hiveId).filter(l => !active.has(l.cardId));
+    return { id: a.hiveId, brainId: a.id, name: a.name, running, executors, recent };
+  });
+  return { agents: store.agents, consults: store.agents.filter(a => a.role === "consult"), hives };
+}
+
 function swarmPayload() {
+  const chats = chatsPayload();
   const r = runners.readRunners();
   const dbg = readDebug({ limit: 0 });
   const quotaBySpec = {};
@@ -122,7 +139,8 @@ function swarmPayload() {
     board: readBoard({ limit: 80 }),
     holds: activeHolds(),
     state: readSwarmState(),
-    logs: listLogs(),
+    logs: [...listLogs(), ...chats.hives.flatMap(h => h.recent)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    chats,
     debug: { stats: summarizeDebug(dbg), events: dbg.slice(-60) },
   };
 }
@@ -258,6 +276,11 @@ http
         if (!r.classified) return send(res, 400, "Clasifica primero al menos un modelo en alto, medio o bajo.");
         const opts = JSON.parse((await readBody(req, 1e5)) || "{}");
         const args = [path.join(ROOT, "swarm.js")];
+        const hives = chatsPayload().hives;
+        if (opts.hiveId && !hives.some(h => h.id === opts.hiveId)) return send(res, 400, "Colmena desconocida.");
+        if (!opts.hiveId && hives.length > 1) return send(res, 400, "Elige una colmena.");
+        const hiveId = opts.hiveId || hives[0]?.id || chat.createAgent({ role: "brain" }).hiveId;
+        args.push("--grupo", hiveId);
         if (opts.plan) args.push("--plan", String(opts.plan));
         if (opts.maxParallel) args.push("--max", String(opts.maxParallel));
         if (opts.timeoutMin) args.push("--timeout", String(opts.timeoutMin));
@@ -274,6 +297,8 @@ http
 
     if (url === "/api/swarm/stop" && req.method === "POST") {
       const st = readSwarmState();
+      const hiveId = new URLSearchParams(req.url.split("?")[1]).get("grupo");
+      if (hiveId && hiveId !== st.hiveId) return send(res, 409, "Esta colmena ya no está en ejecución.");
       if (!st.running || !st.pid) return send(res, 200, JSON.stringify({ stopped: true }), "application/json");
       try { process.kill(st.pid, "SIGTERM"); } catch {}
       setTimeout(broadcastSwarm, 300);
@@ -284,13 +309,15 @@ http
     const logStreamM = url.match(/^\/api\/swarm\/logs\/([\w-]+)\/stream$/);
     if (logStreamM && req.method === "GET") {
       const cardId = logStreamM[1];
-      const file = path.join(LOGS_DIR, `${cardId}.log`);
+      const hiveId = new URLSearchParams(req.url.split("?")[1]).get("grupo") || "";
+      if (hiveId && !/^a\d+-\d+$/.test(hiveId)) return send(res, 400, "Grupo inválido.");
+      const file = path.join(LOGS_DIR, hiveId, `${cardId}.log`);
       res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive" });
       const init = readLogRange(file, 0);
       let pos = init.size;
       const workerInfo = () => {
         const st = readSwarmState();
-        const w = st.running && st.workers ? st.workers[cardId] : null;
+        const w = st.running && (st.hiveId || "") === hiveId && st.workers ? st.workers[cardId] : null;
         return { active: Boolean(w), runner: w?.runner || "", stage: w?.stage || "", title: w?.title || "" };
       };
       res.write(`event: init\ndata: ${JSON.stringify({ cardId, ...init, ...workerInfo() })}\n\n`);
@@ -322,10 +349,111 @@ http
     const logGetM = url.match(/^\/api\/swarm\/logs\/([\w-]+)$/);
     if (logGetM && req.method === "GET") {
       const cardId = logGetM[1];
-      const file = path.join(LOGS_DIR, `${cardId}.log`);
+      const hiveId = new URLSearchParams(req.url.split("?")[1]).get("grupo") || "";
+      if (hiveId && !/^a\d+-\d+$/.test(hiveId)) return send(res, 400, "Grupo inválido.");
+      const file = path.join(LOGS_DIR, hiveId, `${cardId}.log`);
       const st = readSwarmState();
-      const w = st.running && st.workers ? st.workers[cardId] : null;
+      const w = st.running && (st.hiveId || "") === hiveId && st.workers ? st.workers[cardId] : null;
       return send(res, 200, JSON.stringify({ cardId, ...readLogRange(file, 0), active: Boolean(w), runner: w?.runner || "", stage: w?.stage || "" }), "application/json");
+    }
+
+    /* ---------- API Chats (General y Orquestación) ---------- */
+    if (url === "/api/chats" && req.method === "GET") {
+      return send(res, 200, JSON.stringify(chatsPayload()), "application/json");
+    }
+    if (url === "/api/chats" && req.method === "POST") {
+      try {
+        const data = JSON.parse((await readBody(req, 1e5)) || "{}");
+        if (data.projectDir && data.projectDir !== __dirname) throw new Error("El puerto corresponde a otro proyecto. Revisa PORT.");
+        const agent = chat.createAgent(data);
+        return send(res, 201, JSON.stringify({ agent, chats: chatsPayload() }), "application/json");
+      } catch (err) {
+        return send(res, 400, err.message || "No se pudo crear el agente");
+      }
+    }
+
+    const chatStreamM = url.match(/^\/api\/chats\/([\w-]+)\/stream$/);
+    if (chatStreamM && req.method === "GET") {
+      const agentId = chatStreamM[1];
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive" });
+      res.write(`event: ready\ndata: ${JSON.stringify({ agentId })}\n\n`);
+      const unsub = chat.subscribe(agentId, (ev) => {
+        res.write(`event: ${ev.type}\ndata: ${JSON.stringify(ev)}\n\n`);
+      });
+      const ping = setInterval(() => res.write(": ping\n\n"), 20000);
+      req.on("close", () => { unsub(); clearInterval(ping); });
+      return;
+    }
+
+    const chatActM = url.match(/^\/api\/chats\/([\w-]+)\/(send|stop|orchestrate|demote)$/);
+    if (chatActM && req.method === "POST") {
+      const [, agentId, act] = chatActM;
+      try {
+        if (act === "send") {
+          const data = JSON.parse((await readBody(req, 5e5)) || "{}");
+          const out = chat.sendMessage(agentId, data);
+          return send(res, 202, JSON.stringify({ ...out, chats: chatsPayload() }), "application/json");
+        }
+        if (act === "stop") {
+          chat.stopTurn(agentId);
+          return send(res, 200, JSON.stringify({ stopped: true, chats: chatsPayload() }), "application/json");
+        }
+        if (act === "orchestrate") {
+          const data = JSON.parse((await readBody(req, 1e5)) || "{}");
+          const agent = chat.updateAgent(agentId, { role: "brain" });
+          if (data.prompt) chat.sendMessage(agentId, { text: data.prompt });
+          return send(res, 200, JSON.stringify({ agent, chats: chatsPayload() }), "application/json");
+        }
+        if (act === "demote") {
+          chat.updateAgent(agentId, { role: "consult" });
+          return send(res, 200, JSON.stringify({ chats: chatsPayload() }), "application/json");
+        }
+      } catch (err) {
+        return send(res, 400, err.message || "Error en la operación del agente");
+      }
+    }
+
+    const chatIdM = url.match(/^\/api\/chats\/([\w-]+)$/);
+    if (chatIdM && req.method === "PATCH") {
+      try {
+        const data = JSON.parse((await readBody(req, 1e5)) || "{}");
+        const agent = chat.updateAgent(chatIdM[1], data);
+        return send(res, 200, JSON.stringify({ agent, chats: chatsPayload() }), "application/json");
+      } catch (err) {
+        return send(res, 400, err.message || "No se pudo actualizar el agente");
+      }
+    }
+    if (chatIdM && req.method === "DELETE") {
+      try { chat.deleteAgent(chatIdM[1], Object.fromEntries(new URLSearchParams(req.url.split("?")[1]))); } catch (err) { return send(res, 409, err.message); }
+      return send(res, 200, JSON.stringify({ chats: chatsPayload() }), "application/json");
+    }
+
+    /* Adjuntos del chat de agentes (imágenes, PDF, código y texto) */
+    const cfm = url.match(/^\/chat-files\/([\w.-]+)$/);
+    if (cfm && req.method === "GET") {
+      const type = chat.CHAT_FILE_TYPES[path.extname(cfm[1]).slice(1).toLowerCase()];
+      if (!type) return send(res, 404, "No encontrado");
+      fs.readFile(path.join(chat.CHAT_FILES_DIR, cfm[1]), (err, buf) => {
+        if (err) return send(res, 404, "No encontrado");
+        res.writeHead(200, { "Content-Type": type, "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff" });
+        res.end(buf);
+      });
+      return;
+    }
+    if (url === "/api/chat-files" && req.method === "POST") {
+      const orig = decodeURIComponent((req.url.split("?")[1] || "").replace(/^name=/, "")) || "archivo.txt";
+      const chunks = []; let size = 0, tooBig = false;
+      req.on("data", (c) => { size += c.length; if (size > chat.MAX_CHAT_FILE) { tooBig = true; chunks.length = 0; } else if (!tooBig) chunks.push(c); });
+      req.on("end", () => {
+        if (tooBig) return send(res, 413, "Archivo demasiado grande (máx. 20 MB).");
+        try {
+          const saved = chat.saveChatFile(orig, Buffer.concat(chunks));
+          send(res, 200, JSON.stringify(saved), "application/json");
+        } catch (err) {
+          send(res, 415, err.message || "Tipo de archivo no permitido.");
+        }
+      });
+      return;
     }
 
     if (url === "/api/events") {
@@ -375,12 +503,14 @@ http
       return;
     }
 
-    const m = url.match(/^\/vendor\/([\w.-]+\.(js|woff2))$/);
-    if (m) {
-      fs.readFile(path.join(ROOT, "vendor", m[1]), (err, buf) => {
+    const m = url.match(/^\/vendor\/([\w./-]+\.(js|css|woff2|svg))$/);
+    if (m && !m[1].includes("..")) {
+      const full = path.resolve(ROOT, "vendor", m[1]);
+      if (!full.startsWith(path.resolve(ROOT, "vendor") + path.sep)) return send(res, 403, "Prohibido");
+      fs.readFile(full, (err, buf) => {
         if (err) return send(res, 404, "No encontrado");
-        const type = m[2] === "js" ? "text/javascript; charset=utf-8" : "font/woff2";
-        res.writeHead(200, { "Content-Type": type, "Cache-Control": "public, max-age=31536000, immutable" });
+        const mime = { js: "text/javascript; charset=utf-8", css: "text/css; charset=utf-8", woff2: "font/woff2", svg: "image/svg+xml" };
+        res.writeHead(200, { "Content-Type": mime[m[2]] || "application/octet-stream", "Cache-Control": "public, max-age=31536000, immutable" });
         res.end(buf);
       });
       return;

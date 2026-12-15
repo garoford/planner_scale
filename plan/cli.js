@@ -18,6 +18,7 @@
 //   node plan/cli.js set <id> <campo> "valor"   cambia un campo (title, area, phase, priority, tier, depends, scope…)
 //
 // Colmena (ejecución paralela, tablero compartido y runners):
+//   node plan/cli.js colmena "Nombre" [cli:modelo]   crea un grupo con su cerebro en el servidor local
 //   node plan/cli.js scan                barrido bruto de CLIs instalados y modelos (sin clasificar)
 //   node plan/cli.js runners [--raw]     estado de tiers/cuotas (o inventario bruto para clasificar)
 //   node plan/cli.js tier <alto|medio|bajo> <cli:modelo>…   clasifica modelos en un nivel (o "clear")
@@ -153,6 +154,19 @@ const flag = (name) => { const i = args.indexOf("--" + name); return i < 0 ? und
 
 // Comandos que no modifican plan.json directamente (runners, board, swarm)
 async function handleSwarmCommands() {
+  if (cmd === "colmena") {
+    const [name, spec] = args;
+    const role = "brain";
+    const port = Number(process.env.PORT) || 5171;
+    const response = await fetch(`http://127.0.0.1:${port}/api/chats`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ projectDir: __dirname, role, name, ...(spec ? runners.parseSpec(spec) : {}) }),
+    });
+    if (!response.ok) die(await response.text());
+    const { agent } = await response.json();
+    console.log(`Orquestación · ${agent.name} (${agent.cli}:${agent.model})`);
+    return true;
+  }
   if (cmd === "scan") {
     const quiet = args.includes("--quiet");
     const d = await runners.scan();
@@ -551,7 +565,7 @@ function writeAndWarn(S) {
         console.error("✗ Problemas:\n  - " + p.join("\n  - ")); process.exit(1);
       }
       default:
-        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, runners, tier, classify, quota, cooldown, ready, board, post, hold, unhold, swarm, debug`);
+        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, runners, tier, classify, quota, cooldown, ready, board, post, hold, unhold, colmena, swarm, debug`);
     }
   });
   recordCli(true, "", createdCardId ? { card: createdCardId } : {});

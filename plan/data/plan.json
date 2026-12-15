@@ -21,11 +21,15 @@
     {
       "id": "hecho",
       "name": "Hecho"
+    },
+    {
+      "id": "kztah05",
+      "name": "Nueva columna"
     }
   ],
   "areas": [],
   "cards": [],
-  "updated": "2026-12-07T15:35:28.044Z",
+  "updated": "2026-12-15T20:43:24.435Z",
   "phases": [],
   "flows": [],
   "guide": [

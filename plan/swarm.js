@@ -9,7 +9,7 @@ const {
   LOGS_DIR, WORKTREES_DIR, TIERS,
   readPlan, updatePlan,
   appendBoard, readBoard, activeHolds,
-  writeSwarmState, scopesOverlap, logDebug,
+  withLock, readSwarmState, writeSwarmState, scopesOverlap, logDebug,
 } = require("./store");
 const runners = require("./runners");
 
@@ -217,6 +217,10 @@ function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, 
 async function runSwarm(opts = {}) {
   const maxParallel = Math.max(1, Math.min(12, Number(opts.maxParallel) || 3));
   const timeoutMs = Math.max(1, Number(opts.timeoutMin) || 15) * 60 * 1000;
+  const hiveId = opts.hiveId || process.env.PLANNER_HIVE || "";
+  if (hiveId && (!/^a\d+-\d+$/.test(hiveId) || !require("./chat").readChats().agents.some(a => a.role === "brain" && a.hiveId === hiveId)))
+    throw new Error("La colmena indicada no existe.");
+  if (process.env.PLANNER_HIVE && hiveId !== process.env.PLANNER_HIVE) throw new Error("El cerebro pertenece a otra colmena.");
   const planFilter = opts.plan || "";
   const cardFilter = opts.card || "";
   const testCmd = opts.testCmd || "";
@@ -292,7 +296,7 @@ async function runSwarm(opts = {}) {
   const syncState = (running = true) => {
     const obj = {};
     for (const [k, v] of workers.entries()) obj[k] = v;
-    writeSwarmState({ running, pid: running ? process.pid : null, startedAt, baseBranch, plan: planFilter, maxParallel, workers: obj, stats });
+    writeSwarmState({ hiveId, running, pid: running ? process.pid : null, startedAt, baseBranch, plan: planFilter, maxParallel, workers: obj, stats });
   };
 
   const onStop = () => {
@@ -306,13 +310,16 @@ async function runSwarm(opts = {}) {
         if (c && c.col === "curso") { delete c.lease; c.col = "listo"; }
       }
     });
-    syncState(false);
+    syncState(true);
   };
+  withLock(() => {
+    if (readSwarmState().running) throw new Error("Ya hay una ejecución activa en el proyecto.");
+    syncState(true);
+  });
   process.on("SIGINT", onStop);
   process.on("SIGTERM", onStop);
 
   appendBoard({ kind: "info", agent: "swarm", msg: `Colmena iniciada (máx ${maxParallel} en paralelo, rama ${baseBranch}${planFilter ? ", plan " + planFilter : ""})` });
-  syncState(true);
 
   // Cola Single-Writer para integrar ramas a la rama base una por una
   function enqueueMerge(job) {
@@ -371,7 +378,7 @@ async function runSwarm(opts = {}) {
         appendBoard({ kind: "info", card: card.id, runner: resolver.spec, msg: `Conflicto al integrar ${branch}; invocando ${resolver.spec} para resolver` });
         const mg = await execGit(["merge", "--no-commit", "--no-ff", baseBranch], wtPath);
         if (!mg.ok) {
-          const logFile = path.join(LOGS_DIR, `${card.id}-conflict.log`);
+          const logFile = path.join(LOGS_DIR, hiveId, `${card.id}-conflict.log`);
           const res = await spawnRunnerProcess({
             cliObj: resolver.cliObj,
             model: resolver.model,
@@ -503,7 +510,7 @@ async function runSwarm(opts = {}) {
         testCmd,
         handoff,
       });
-      const logFile = path.join(LOGS_DIR, `${card.id}.log`);
+      const logFile = path.join(LOGS_DIR, hiveId, `${card.id}.log`);
       log(`→ [${card.id}] ${handoff ? "relevo" : "lanzada"} en ${runner.spec}${card.effort ? ` (raz. ${card.effort})` : ""} (worktree ${branch}${wt.reused ? ", avance conservado" : ""})`);
       const res = await spawnRunnerProcess({
         cliObj: runner.cliObj,
@@ -593,7 +600,7 @@ async function runSwarm(opts = {}) {
       // Otro fallo / timeout
       if (!res.ok) {
         const why = res.timedOut ? `timeout (${Math.round(timeoutMs / 60000)}m)` : `exit ${res.code}`;
-        appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: `Falló (${why}). Log: plan/data/logs/${card.id}.log` });
+        appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: `Falló (${why}). Log: ${path.relative(repoRoot, logFile)}` });
         updatePlan((S) => {
           const c = S.cards.find((x) => x.id === card.id);
           if (c) { delete c.lease; c.col = "listo"; }
@@ -626,7 +633,7 @@ async function runSwarm(opts = {}) {
       stats.failed++;
     } finally {
       workers.delete(card.id);
-      syncState(!stopping);
+      syncState(true);
     }
   }
 
@@ -686,13 +693,14 @@ async function runCli(argv = process.argv.slice(2)) {
 
   if (has("help") || has("h")) {
     console.log(
-      "Uso: node plan/swarm.js [--plan <id>] [--max <n>] [--timeout <min>] [--min-quota <pct>] [--test \"<cmd>\"] [--card <cN>] [--allow-unscoped] [--refresh-quota] [--skip-quota] [--dry-run]"
+      "Uso: node plan/swarm.js [--grupo <id>] [--plan <id>] [--max <n>] [--timeout <min>] [--min-quota <pct>] [--test \"<cmd>\"] [--card <cN>] [--allow-unscoped] [--refresh-quota] [--skip-quota] [--dry-run]"
     );
     return;
   }
 
   const minQ = flag("min-quota");
   const res = await runSwarm({
+    hiveId: flag("grupo") || "",
     plan: flag("plan") || "",
     maxParallel: +(flag("max") || 3),
     timeoutMin: +(flag("timeout") || 15),

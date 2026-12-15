@@ -25,7 +25,7 @@ fi
 
 if [ -d "$DEST" ]; then
   action="actualizado"
-  for keep in plan.json runners.json board.jsonl; do
+  for keep in plan.json runners.json board.jsonl chats.json; do
     [ -f "$DEST/data/$keep" ] && cp "$DEST/data/$keep" "$tmp/$keep.keep"
   done
 else
@@ -34,7 +34,7 @@ fi
 
 mkdir -p "$DEST"
 cp -R "$src/." "$DEST/"
-for keep in runners.json board.jsonl; do
+for keep in runners.json board.jsonl chats.json; do
   [ -f "$tmp/$keep.keep" ] && cp "$tmp/$keep.keep" "$DEST/data/$keep"
 done
 if [ -f "$tmp/plan.json.keep" ]; then

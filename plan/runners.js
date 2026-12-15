@@ -192,48 +192,6 @@ async function probeOpencode() {
   };
 }
 
-async function probePi() {
-  const binPath = whichSync("pi");
-  if (!binPath) return null;
-  const [ver, list] = await Promise.all([
-    execAsync("pi", ["--version"], 3000),
-    execAsync("pi", ["--list-models"], 4500),
-  ]);
-  const auth = Boolean(
-    exists(HOME, ".pi", "agent", "auth.json") ||
-    exists(HOME, ".pi", "agent", "settings.json") ||
-    process.env.ANTHROPIC_API_KEY ||
-    process.env.OPENAI_API_KEY ||
-    process.env.GEMINI_API_KEY
-  );
-  const models = [];
-  const meta = {};
-  if (list.ok) {
-    for (const raw of list.stdout.split(/\r?\n/)) {
-      const l = raw.trim();
-      if (!l || /^provider\s+model/i.test(l) || /^[-=]+/.test(l)) continue;
-      const cols = l.split(/\s+/);
-      if (cols.length >= 2) {
-        const id = `${cols[0]}/${cols[1]}`;
-        models.push(id);
-        if (cols[2]) meta[id] = { context: cols[2], thinking: cols[4] === "yes" };
-      }
-    }
-  }
-  if (!models.length) models.push("default");
-  return {
-    id: "pi",
-    name: "Pi",
-    bin: "pi",
-    path: binPath,
-    version: firstLine(ver.out),
-    auth,
-    models: uniq(models),
-    ...(Object.keys(meta).length ? { modelMeta: meta } : {}),
-    modelSource: list.ok ? "cli" : "fallback",
-  };
-}
-
 // Grok Build suele instalarse como binario `agent` (y/o alias `grok`).
 // Comprobamos `--version` / `--help` para verificar que realmente es Grok Build y no otro `agent`.
 async function probeGrokBuild() {
@@ -380,10 +338,12 @@ function defaultData() {
 function readRunners() {
   try {
     const d = JSON.parse(fs.readFileSync(RUNNERS_FILE, "utf8"));
-    d.clis ||= [];
+    // Descarta Pi de los inventarios guardados por versiones anteriores.
+    d.clis = (d.clis || []).filter((c) => c.id !== "pi");
     d.tiers ||= { alto: [], medio: [], bajo: [] };
-    for (const t of TIERS) d.tiers[t] = Array.isArray(d.tiers[t]) ? d.tiers[t] : [];
+    for (const t of TIERS) d.tiers[t] = Array.isArray(d.tiers[t]) ? d.tiers[t].filter((spec) => parseSpec(spec).cli !== "pi") : [];
     d.state ||= {};
+    for (const spec of Object.keys(d.state)) if (parseSpec(spec).cli === "pi") delete d.state[spec];
     if (typeof d.minQuotaPct !== "number") d.minQuotaPct = DEFAULT_MIN_QUOTA_PCT;
     d.classified = Boolean(TIERS.some((t) => d.tiers[t].length > 0));
     expireCooldowns(d);
@@ -433,7 +393,6 @@ async function scan() {
     timed("gemini", probeGemini),
     timed("codex", probeCodex),
     timed("opencode", probeOpencode),
-    timed("pi", probePi),
     timed("grok", probeGrokBuild),
     timed("agy", probeAgy),
   ])).filter(Boolean);
@@ -537,7 +496,7 @@ function normalizeSpecList(d, specs) {
   for (const raw of specs) {
     const { cli, spec } = parseSpec(raw);
     if (!cli) continue;
-    if (cliIds.size && !cliIds.has(cli)) {
+    if (cli === "pi" || (cliIds.size && !cliIds.has(cli))) {
       throw new Error(`CLI "${cli}" no detectado (disponibles: ${[...cliIds].join(", ")})`);
     }
     if (!out.includes(spec)) out.push(spec);
@@ -713,7 +672,7 @@ function buildCommand(cliObj, model, prompt, { effort = "" } = {}) {
       return {
         bin,
         args: [
-          "exec", "--full-auto", "--ephemeral",
+          "exec", "--sandbox", "workspace-write", "--ephemeral",
           ...(m ? ["-m", m] : []),
           ...(effEn ? ["-c", `model_reasoning_effort="${effEn === "max" ? "high" : effEn}"`] : []),
           prompt,
@@ -723,16 +682,6 @@ function buildCommand(cliObj, model, prompt, { effort = "" } = {}) {
       return {
         bin,
         args: ["run", ...(m ? ["-m", m] : []), prompt],
-      };
-    case "pi":
-      return {
-        bin,
-        args: [
-          "-p", "--no-session",
-          ...(m ? ["--model", m] : []),
-          ...(effEn ? ["--thinking", effEn] : []),
-          prompt,
-        ],
       };
     case "grok":
       return {
