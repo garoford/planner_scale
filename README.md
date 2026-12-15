@@ -80,16 +80,12 @@ Para repartir tareas, clasifica los modelos disponibles en los niveles alto, med
 
 Cuando Planner detecta Remote Control en la máquina, activa **RC Entornos locales**. Puedes apagarlo en **Configuración → Complementos**. Desde **Entornos locales** puedes consultar servicios, abrir enlaces y gestionar publicaciones y túneles.
 
-Si Planner solicita vincular el navegador, genera el código en la carpeta del proyecto.
+Si abres Planner desde un subdominio de RC, el complemento usa la sesión de Remote Control del mismo navegador. Actualiza ambos proyectos para usar esta integración. Si la sesión caducó, abre RC, inicia sesión y vuelve a Planner. La lista se actualizará automáticamente.
 
-```sh
-node plan/addons/pair.js
-```
-
-El código es de un solo uso y caduca en cinco minutos. El navegador recuerda el acceso durante 30 días.
+En la propia máquina puedes entrar por `http://127.0.0.1:5171` con el puerto que indique el instalador.
 
 > [!IMPORTANT]
-> El inicio automático escucha en la interfaz local. Publicar Planner mediante un túnel puede exponer tu proyecto y sus agentes a terceros. La vinculación del complemento protege la gestión de entornos, no el resto de Planner.
+> El inicio automático escucha en la interfaz local. Publicar Planner mediante un túnel puede exponer tu proyecto y sus agentes a terceros. La sesión de RC solo protege la gestión de entornos.
 
 ## Terminal
 

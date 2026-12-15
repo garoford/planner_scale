@@ -1,8 +1,8 @@
 const api = "/api/addons/rc";
 const dialog = $("#rc-dialog"), list = $("#rc-list"), message = $("#rc-status");
-const auth = $("#rc-auth"), refresh = $("#rc-refresh");
+const refresh = $("#rc-refresh");
 const localhost = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
-let plannerPort, proxyPort, busy = false, items = [];
+let rcOrigin = "", plannerPort, proxyPort, busy = false, items = [];
 // En la ruta autenticada /p/ de RC se usa la sesión del propio panel.
 const native = new URLSearchParams(location.search).has("rc-dev");
 export const rcLocal = {
@@ -13,6 +13,8 @@ export const rcLocal = {
     if (!response.ok) return false;
     const info = await response.json();
     plannerPort = info.port;
+    rcOrigin = info.base && location.protocol === "https:" && location.host.endsWith("." + info.base)
+      ? "https://" + info.base : "";
     return info.available === true;
   },
   open() { if (!busy) { list.replaceChildren(); summary.hidden = true; load(); } }
@@ -22,7 +24,7 @@ function address(link) {
   if (typeof link !== "string") return "";
   if (/^https?:\/\//i.test(link)) return link;
   if (/^\/p\/[a-z0-9-]+\/$/.test(link)) {
-    if (native) return location.origin + link;
+    if (rcOrigin || native) return (rcOrigin || location.origin) + link;
     if (localhost && proxyPort) return "http://localhost:" + proxyPort + link;
   }
   return "";
@@ -74,46 +76,51 @@ function row(item) {
 
 }
 
-async function load(action, key = "") {
+async function load(action) {
   if (busy) return;
   busy = true;
   refresh.disabled = list.inert = true;
-  auth.hidden = true;
   message.textContent = action ? "Aplicando cambios…" : "Consultando entornos…";
   try {
-    const headers = native ? {} : {"X-Planner-Addon":"rc", "X-RC-Key":key};
+    const endpoint = rcOrigin ? rcOrigin + "/rc-planner-local" : native ? "/rc-local?fresh=1" : api + "/environments";
+    const headers = native && !rcOrigin ? {} : {"X-Planner-Addon":"rc"};
     if (action) headers["Content-Type"] = "application/json";
-    const res = await fetch(native ? "/rc-local?fresh=1" : api + "/environments", {
+    const res = await fetch(endpoint, {
+      credentials: "include", redirect: "error",
       method: action ? "POST" : "GET", cache:"no-store", headers,
       body: action ? JSON.stringify(action) : undefined
     });
-    const data = await res.json();
-    if (res.status === 401 && !native) {
+    if (res.status === 401 && rcOrigin) {
+      items = [];
       list.replaceChildren();
       summary.hidden = true;
-      items = [];
-      auth.hidden = false;
-      $("input", auth).focus();
+      const link = document.createElement("a");
+      link.href = rcOrigin;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      link.className = "btn sm";
+      link.textContent = "Abrir Remote Control";
+      message.replaceChildren("Inicia sesión en RC para ver los entornos. ", link);
+      return;
     }
+    const data = await res.json();
     if (!res.ok || data.error || !Array.isArray(data.items))
       throw new Error(data.error || "No se pudo actualizar la lista.");
     message.textContent = "";
     draw(data);
   } catch (err) {
-    message.textContent = err instanceof SyntaxError ? "Remote Control no respondió." : err.message;
+    message.textContent = rcOrigin && err instanceof TypeError
+      ? "No se pudo conectar. Comprueba que Remote Control esté actualizado y activo."
+      : err instanceof SyntaxError ? "Remote Control no respondió." : err.message;
   } finally {
     busy = false;
     refresh.disabled = list.inert = false;
   }
 }
-$("#rc-copy").onclick = () => copyRef($("code", auth).textContent);
 refresh.onclick = () => load();
-auth.onsubmit = e => {
-  e.preventDefault();
-  const key = $("input", auth).value.trim().toLowerCase();
-  auth.reset();
-  load(undefined, key);
-};
+window.addEventListener("focus", () => {
+  if (dialog.open && message.querySelector("a")) load();
+});
 list.onclick = async e => {
   const btn = e.target.closest("button");
   if (!btn || busy) return;

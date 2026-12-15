@@ -23,9 +23,10 @@ def proxy_port():
 def run(req):
     proxy = proxy_port()
     if req["op"] == "detect" or not proxy:
-        return {"available": bool(proxy)}
+        base = rc.subdomain_base()
+        return {"available": bool(proxy), "base": base}
     # RC reescribe Host y Origin al publicar Planner.
-    if not req["authorized"] and any(x["port"] == req["planner"] for x in rc.load_shares().values()):
+    if not req["direct"] and any(x["port"] == req["planner"] for x in rc.load_shares().values()):
         return {"locked": True}
     own = {proxy}
     data = rc.payload(own, fresh=True)

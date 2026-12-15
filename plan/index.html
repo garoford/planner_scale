@@ -4473,12 +4473,6 @@ load().then(() => { renderFilters(); render(); listen(); loadSwarm(false); });
       <button class="btn ghost icon" data-dismiss aria-label="Cerrar">×</button>
     </div>
     <div id="rc-status" role="status"></div>
-    <form id="rc-auth" hidden>
-      <span>Ejecuta en la terminal del proyecto</span>
-      <div class="env-actions"><code>node plan/addons/pair.js</code><button type="button" class="btn sm ghost" id="rc-copy">Copiar</button></div>
-      <input type="text" placeholder="Código de un solo uso" class="inp" aria-label="Código de un solo uso" autocomplete="one-time-code" spellcheck="false" required>
-      <button class="btn primary">Vincular durante 30 días</button>
-    </form>
     <div id="rc-summary" hidden><span></span><label>Mostrar todo <input id="rc-all" class="addon-toggle" type="checkbox" role="switch"></label></div>
     <div id="rc-list"></div>
   </section>

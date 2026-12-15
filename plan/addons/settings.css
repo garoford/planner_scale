@@ -20,7 +20,6 @@ dialog.settings-dialog { width: min(680px, calc(100vw - 28px)); max-height: 85dv
 .addon-toggle:checked::before { transform: translateX(16px); }
 .addon-toggle:disabled { opacity: .45; cursor: not-allowed; }
 .addon-toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
-#rc-auth { padding: 12px 0; }
 #rc-status:empty { display: none; }
 .env-row { border-top: 1px solid var(--line); padding: 14px 0; overflow-wrap: anywhere; font-size: 14px; }
 .env-actions { margin-top: 10px; flex-wrap: wrap; gap: 6px; }
