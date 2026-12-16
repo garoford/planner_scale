@@ -113,13 +113,15 @@ function updatePlan(mutator) {
 }
 
 /* ---------- Muro append-only (board.jsonl) ---------- */
-function appendBoard({ kind = "info", card = "", agent = "", runner = "", msg = "" }) {
+function appendBoard({ kind = "info", card = "", agent = "", runner = "", msg = "", hiveId = "" }) {
   ensureDataDir();
   const k = BOARD_KINDS.has(kind) ? kind : "info";
+  const gid = String(hiveId || process.env.PLANNER_HIVE || "").trim();
   const entry = {
     id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
     ts: new Date().toISOString(),
     kind: k,
+    ...(gid ? { hiveId: gid } : {}),
     ...(card ? { card } : {}),
     ...(agent ? { agent } : {}),
     ...(runner ? { runner } : {}),
@@ -129,14 +131,16 @@ function appendBoard({ kind = "info", card = "", agent = "", runner = "", msg = 
   return entry;
 }
 
-function readBoard({ limit = 80, card = "", kind = "" } = {}) {
+function readBoard({ limit = 80, card = "", kind = "", hiveId = "" } = {}) {
   let raw = "";
   try { raw = fs.readFileSync(BOARD_FILE, "utf8"); } catch { return []; }
+  const gid = String(hiveId || "").trim();
   const out = [];
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line);
+      if (gid && e.hiveId !== gid) continue;
       if (card && e.card !== card) continue;
       if (kind && e.kind !== kind) continue;
       out.push(e);
@@ -146,8 +150,8 @@ function readBoard({ limit = 80, card = "", kind = "" } = {}) {
 }
 
 // Holds activos: un hold sigue activo hasta que llegue un unhold posterior para el mismo target ("*" o cardId).
-function activeHolds(entries = null) {
-  const list = entries || readBoard({ limit: 0 });
+function activeHolds(entries = null, { hiveId = "" } = {}) {
+  const list = entries || readBoard({ limit: 0, hiveId });
   const map = new Map();
   for (const e of list) {
     const key = e.card || "*";
@@ -158,6 +162,19 @@ function activeHolds(entries = null) {
     }
   }
   return [...map.values()];
+}
+
+function deleteGroupBoard(hiveId) {
+  const gid = String(hiveId || "").trim();
+  if (!gid) return;
+  try {
+    const raw = fs.readFileSync(BOARD_FILE, "utf8");
+    const kept = raw.split("\n").filter((line) => {
+      if (!line.trim()) return false;
+      try { return JSON.parse(line).hiveId !== gid; } catch { return true; }
+    });
+    fs.writeFileSync(BOARD_FILE, kept.length ? kept.join("\n") + "\n" : "", "utf8");
+  } catch {}
 }
 
 /* ---------- Log de debug y tiempos (debug.jsonl) ---------- */
@@ -175,6 +192,7 @@ function logDebug(ev = {}) {
   try {
     ensureDataDir();
     rotateDebugIfNeeded();
+    const gid = String(ev.hiveId || process.env.PLANNER_HIVE || "").trim();
     const entry = {
       ts: new Date().toISOString(),
       pid: process.pid,
@@ -182,6 +200,7 @@ function logDebug(ev = {}) {
       op: ev.op || "",
       ok: ev.ok !== false,
       ms: Math.max(0, Math.round(Number(ev.ms) || 0)),
+      ...(gid ? { hiveId: gid } : {}),
       ...(ev.lockWaitMs ? { lockWaitMs: Math.round(ev.lockWaitMs) } : {}),
       ...(ev.card ? { card: ev.card } : {}),
       ...(ev.runner ? { runner: ev.runner } : {}),
@@ -197,14 +216,16 @@ function logDebug(ev = {}) {
   }
 }
 
-function readDebug({ limit = 100, src = "", op = "", card = "", onlyErrors = false } = {}) {
+function readDebug({ limit = 100, src = "", op = "", card = "", hiveId = "", onlyErrors = false } = {}) {
   let raw = "";
   try { raw = fs.readFileSync(DEBUG_FILE, "utf8"); } catch { return []; }
+  const gid = String(hiveId || "").trim();
   const out = [];
   for (const line of raw.split("\n")) {
     if (!line.trim()) continue;
     try {
       const e = JSON.parse(line);
+      if (gid && e.hiveId !== gid) continue;
       if (src && e.src !== src) continue;
       if (op && e.op !== op) continue;
       if (card && e.card !== card) continue;
@@ -215,8 +236,20 @@ function readDebug({ limit = 100, src = "", op = "", card = "", onlyErrors = fal
   return limit > 0 ? out.slice(-limit) : out;
 }
 
-function clearDebug() {
-  try { fs.rmSync(DEBUG_FILE, { force: true }); } catch {}
+function clearDebug({ hiveId = "" } = {}) {
+  const gid = String(hiveId || "").trim();
+  if (!gid) {
+    try { fs.rmSync(DEBUG_FILE, { force: true }); } catch {}
+    return;
+  }
+  try {
+    const raw = fs.readFileSync(DEBUG_FILE, "utf8");
+    const kept = raw.split("\n").filter((line) => {
+      if (!line.trim()) return false;
+      try { return JSON.parse(line).hiveId !== gid; } catch { return true; }
+    });
+    fs.writeFileSync(DEBUG_FILE, kept.length ? kept.join("\n") + "\n" : "", "utf8");
+  } catch {}
 }
 
 function summarizeDebug(entries = null) {
@@ -375,7 +408,7 @@ module.exports = {
   DATA_DIR, PLAN_FILE, LOCK_FILE, BOARD_FILE, DEBUG_FILE, SWARM_FILE, LOGS_DIR, WORKTREES_DIR,
   BOARD_KINDS, TIERS, EFFORTS, normEffort,
   withLock, getLastLockWaitMs, readPlanRaw, readPlan, writePlanAtomic, updatePlan,
-  appendBoard, readBoard, activeHolds,
+  appendBoard, readBoard, activeHolds, deleteGroupBoard,
   logDebug, readDebug, clearDebug, summarizeDebug,
   readSwarmState, writeSwarmState,
   normScopeItem, scopesOverlap, hasCycle,

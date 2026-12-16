@@ -54,9 +54,9 @@ module.exports = async function handle(req, res, { send, readBody, PORT }) {
     const data = await bridge({ ...input, planner:PORT, direct });
     if (data.locked) return locked();
     if (!data.items) return reply(409, {error:data.error || "Remote Control se desconectó."});
-    const items = data.items.map(({port,name,web,share,down,addr,dev}) =>
-      ({port,name,dev,web:web && {framework:web.framework,title:web.title},share,down,addr}));
-    reply(200, {items, proxy:data.proxy});
+    const items = data.items.map(({port,name,web,share,slug,down,addr,addrs,dev,process:proc,cwd,container}) =>
+      ({port,name,dev,web:web && {framework:web.framework,title:web.title},share,slug:slug || "",down:!!down,addr,addrs:addrs || (addr ? [addr] : []),process:proc || "",cwd:cwd || "",container:container || ""}));
+    reply(200, {items, proxy:data.proxy, aliases:data.aliases || [], subdomains:!!data.subdomains});
   } catch { reply(503, {error:"No se pudo consultar Remote Control."}); }
   finally { busy = false; }
 };

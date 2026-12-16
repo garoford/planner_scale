@@ -138,7 +138,7 @@ function findReadyCards(plan, { planFilter, cardFilter, inFlightCards, holds, al
   return selected;
 }
 
-function releaseExpiredLeases(ttlMs) {
+function releaseExpiredLeases(ttlMs, hiveId = "") {
   updatePlan((S) => {
     const now = Date.now();
     for (const c of S.cards) {
@@ -147,7 +147,7 @@ function releaseExpiredLeases(ttlMs) {
       if (exp <= now && c.col === "curso") {
         delete c.lease;
         c.col = "listo";
-        appendBoard({ kind: "info", card: c.id, msg: "Lease expirado; tarjeta devuelta a Listo" });
+        appendBoard({ kind: "info", card: c.id, hiveId, msg: "Lease expirado; tarjeta devuelta a Listo" });
       }
     }
   });
@@ -173,7 +173,7 @@ async function prepareWorktree(repoRoot, cardId, { reuse = false } = {}) {
   return { wtPath, branch, reused: false };
 }
 
-function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, timeoutMs, activeChildren }) {
+function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, timeoutMs, activeChildren, hiveId = "" }) {
   return new Promise((resolve) => {
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
     const { bin, args } = runners.buildCommand(cliObj, model, prompt, { effort });
@@ -183,7 +183,7 @@ function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, 
     const child = spawn(bin, args, {
       cwd,
       stdio: ["ignore", "pipe", "pipe"],
-      env: { ...process.env, PLANNER_AGENT: `${cliObj.id}:${model}` },
+      env: { ...process.env, PLANNER_AGENT: `${cliObj.id}:${model}`, ...(hiveId ? { PLANNER_HIVE: hiveId } : {}) },
     });
     activeChildren.add(child);
     let tail = "";
@@ -219,8 +219,8 @@ async function runSwarm(opts = {}) {
   const timeoutMs = Math.max(1, Number(opts.timeoutMin) || 15) * 60 * 1000;
   const hiveId = opts.hiveId || process.env.PLANNER_HIVE || "";
   if (hiveId && (!/^a\d+-\d+$/.test(hiveId) || !require("./chat").readChats().agents.some(a => a.role === "brain" && a.hiveId === hiveId)))
-    throw new Error("La colmena indicada no existe.");
-  if (process.env.PLANNER_HIVE && hiveId !== process.env.PLANNER_HIVE) throw new Error("El cerebro pertenece a otra colmena.");
+    throw new Error("El grupo de orquestación indicado no existe.");
+  if (process.env.PLANNER_HIVE && hiveId !== process.env.PLANNER_HIVE) throw new Error("El cerebro pertenece a otro grupo de orquestación.");
   const planFilter = opts.plan || "";
   const cardFilter = opts.card || "";
   const testCmd = opts.testCmd || "";
@@ -243,26 +243,33 @@ async function runSwarm(opts = {}) {
     log("No hay inventario de CLIs todavía; ejecutando escaneo bruto…");
     rData = await runners.scan();
   }
-  if (!rData.classified) {
-    log("Los modelos detectados aún no están clasificados en alto / medio / bajo.");
-    log(runners.formatSummary(rData, { raw: true }));
-    log("\nClasifica TODOS los CLIs con: node plan/cli.js classify '{\"alto\":[...],\"medio\":[...],\"bajo\":[...]}'");
-    return { ok: false, reason: "unclassified" };
+  if (!runners.isClassifiedForGroup(rData, hiveId)) {
+    log("Los modelos del grupo aún no están clasificados; consultando ranking de Artificial Analysis…");
+    try {
+      const ranked = await runners.rankFromLeaderboard({ hiveId });
+      rData = ranked.data;
+      log(`✓ Clasificación automática lista (${ranked.matched} modelos · líder ${ranked.leader.name} ${ranked.leader.score})`);
+    } catch (err) {
+      log(`⚠ No se pudo obtener el ranking automático (${err.message}).`);
+      log(runners.formatSummary(rData, { raw: true, hiveId }));
+      log(`\nClasifica con: node plan/cli.js rank${hiveId ? " --grupo " + hiveId : ""}  (o manual: node plan/cli.js classify '{"alto":[...],"medio":[...],"bajo":[...]}')`);
+      return { ok: false, reason: "unclassified" };
+    }
   }
   if (!skipQuota) {
     rData = await runners.refreshQuotas({ force: Boolean(opts.refreshQuota) });
   }
-  const unc = runners.unclassifiedReport(rData);
+  const unc = runners.unclassifiedReport(rData, { hiveId });
   if (unc.missingClis.length) {
-    log(`⚠ Aviso: hay CLIs autenticados sin modelos clasificados (${unc.missingClis.join(", ")}). Usa 'node plan/cli.js classify' para aprovecharlos.`);
+    log(`⚠ Aviso: hay CLIs autenticados sin modelos clasificados (${unc.missingClis.join(", ")}). Usa 'node plan/cli.js rank' o 'classify' para aprovecharlos.`);
   }
 
   // 3. Dry-run: muestra qué ola arrancaría ahora sin tocar nada
   if (dryRun) {
     const { plan } = readPlan();
-    const holds = activeHolds();
+    const holds = activeHolds(null, { hiveId });
     const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards: [], holds, allowUnscoped });
-    log(`# Dry-run colmena · rama base: ${baseBranch} · paralelo máx: ${maxParallel} · cuota mín: ${minQuotaPct ?? rData.minQuotaPct}%`);
+    log(`# Dry-run orquestación${hiveId ? " (" + hiveId + ")" : ""} · rama base: ${baseBranch} · paralelo máx: ${maxParallel} · cuota mín: ${minQuotaPct ?? rData.minQuotaPct}%`);
     if (holds.length) log(`Holds activos: ${holds.map((h) => `[${h.card || "GLOBAL"}] ${h.msg}`).join(" · ")}`);
     if (!ready.length) {
       log("Ninguna tarjeta lista y desbloqueada para lanzar ahora.");
@@ -272,11 +279,12 @@ async function runSwarm(opts = {}) {
     const inFlight = {};
     for (const c of ready.slice(0, maxParallel)) {
       const tier = c.tier || "medio";
-      const pick = runners.pickRunner(tier, { allowFallbackTier: false, inFlight, minQuotaPct });
+      const pick = runners.pickRunner(tier, { allowFallbackTier: false, inFlight, minQuotaPct, hiveId });
       if (pick) inFlight[pick.spec] = (inFlight[pick.spec] || 0) + 1;
       const qStr = pick?.quota ? ` (${pick.quota.remainingPct}% cuota)` : "";
+      const scStr = pick?.ranking ? ` [${pick.ranking.score}]` : "";
       const efStr = c.effort ? ` · raz. ${c.effort}` : "";
-      log(`  - [${c.id}] ${c.title} · tier ${tier}${efStr} → ${pick ? pick.spec + qStr : "SIN RUNNER CON CUOTA EN TIER " + tier} · scope: ${(c.scope || []).join(", ") || "exclusivo"}`);
+      log(`  - [${c.id}] ${c.title} · tier ${tier}${efStr} → ${pick ? pick.spec + scStr + qStr : "SIN RUNNER CON CUOTA EN TIER " + tier} · scope: ${(c.scope || []).join(", ") || "exclusivo"}`);
     }
     return { ok: true, ready };
   }
@@ -319,12 +327,12 @@ async function runSwarm(opts = {}) {
   process.on("SIGINT", onStop);
   process.on("SIGTERM", onStop);
 
-  appendBoard({ kind: "info", agent: "swarm", msg: `Colmena iniciada (máx ${maxParallel} en paralelo, rama ${baseBranch}${planFilter ? ", plan " + planFilter : ""})` });
+  appendBoard({ kind: "info", agent: "swarm", hiveId, msg: `Orquestación iniciada (máx ${maxParallel} en paralelo, rama ${baseBranch}${planFilter ? ", plan " + planFilter : ""})` });
 
   // Cola Single-Writer para integrar ramas a la rama base una por una
   function enqueueMerge(job) {
     mergeChain = mergeChain.then(() => integrateWorktree(job)).catch((err) => {
-      appendBoard({ kind: "error", card: job.card.id, runner: job.runner.spec, msg: `Error en integrador: ${err.message}` });
+      appendBoard({ kind: "error", card: job.card.id, runner: job.runner.spec, hiveId, msg: `Error en integrador: ${err.message}` });
     });
     return mergeChain;
   }
@@ -340,7 +348,7 @@ async function runSwarm(opts = {}) {
     if (!diff.ok) {
       const c0 = Date.now();
       const cm = await execGit(["commit", "-m", `plan(${card.id}): ${card.title}`], wtPath);
-      logDebug({ src: "swarm", op: "commit", card: card.id, runner: runner.spec, ok: cm.ok, ms: Date.now() - c0, ...(cm.ok ? {} : { error: cm.out }) });
+      logDebug({ src: "swarm", op: "commit", hiveId, card: card.id, runner: runner.spec, ok: cm.ok, ms: Date.now() - c0, ...(cm.ok ? {} : { error: cm.out }) });
       if (!cm.ok) throw new Error(`commit falló: ${cm.out}`);
     }
 
@@ -348,9 +356,9 @@ async function runSwarm(opts = {}) {
     if (testCmd) {
       const t0 = Date.now();
       const t1 = await execShell(testCmd, wtPath);
-      logDebug({ src: "swarm", op: "test_pre", card: card.id, runner: runner.spec, ok: t1.ok, ms: Date.now() - t0, ...(t1.ok ? {} : { error: t1.out.slice(-200) }) });
+      logDebug({ src: "swarm", op: "test_pre", hiveId, card: card.id, runner: runner.spec, ok: t1.ok, ms: Date.now() - t0, ...(t1.ok ? {} : { error: t1.out.slice(-200) }) });
       if (!t1.ok) {
-        appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: `Falló verificación (${testCmd}); rama ${branch} conservada` });
+        appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Falló verificación (${testCmd}); rama ${branch} conservada` });
         updatePlan((S) => {
           const c = S.cards.find((x) => x.id === card.id);
           if (c) {
@@ -368,14 +376,14 @@ async function runSwarm(opts = {}) {
     // Rebase sobre la rama base actual
     const rb0 = Date.now();
     let rb = await execGit(["rebase", baseBranch], wtPath);
-    logDebug({ src: "swarm", op: "rebase", card: card.id, runner: runner.spec, ok: rb.ok, ms: Date.now() - rb0, ...(rb.ok ? {} : { error: "conflicto" }) });
+    logDebug({ src: "swarm", op: "rebase", hiveId, card: card.id, runner: runner.spec, ok: rb.ok, ms: Date.now() - rb0, ...(rb.ok ? {} : { error: "conflicto" }) });
     if (!rb.ok) {
       await execGit(["rebase", "--abort"], wtPath);
       // Intento único con un runner de tier alto para resolver el conflicto semántico
-      const resolver = runners.pickRunner("alto");
+      const resolver = runners.pickRunner("alto", { hiveId });
       let resolved = false;
       if (resolver && !stopping) {
-        appendBoard({ kind: "info", card: card.id, runner: resolver.spec, msg: `Conflicto al integrar ${branch}; invocando ${resolver.spec} para resolver` });
+        appendBoard({ kind: "info", card: card.id, runner: resolver.spec, hiveId, msg: `Conflicto al integrar ${branch}; invocando ${resolver.spec} para resolver` });
         const mg = await execGit(["merge", "--no-commit", "--no-ff", baseBranch], wtPath);
         if (!mg.ok) {
           const logFile = path.join(LOGS_DIR, hiveId, `${card.id}-conflict.log`);
@@ -387,8 +395,9 @@ async function runSwarm(opts = {}) {
             logFile,
             timeoutMs: Math.min(timeoutMs, 10 * 60 * 1000),
             activeChildren,
+            hiveId,
           });
-          logDebug({ src: "swarm", op: "conflict_resolve", card: card.id, runner: resolver.spec, tier: "alto", ok: res.ok, ms: res.durationMs });
+          logDebug({ src: "swarm", op: "conflict_resolve", hiveId, card: card.id, runner: resolver.spec, tier: "alto", ok: res.ok, ms: res.durationMs });
           if (res.ok) {
             await execGit(["add", "-A", "--", ".", ":!plan/data"], wtPath);
             const cm = await execGit(["commit", "--no-edit"], wtPath);
@@ -401,7 +410,7 @@ async function runSwarm(opts = {}) {
         }
       }
       if (!resolved) {
-        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, msg: `Conflicto de git al integrar ${branch}. Rama conservada para revisión.` });
+        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, hiveId, msg: `Conflicto de git al integrar ${branch}. Rama conservada para revisión.` });
         updatePlan((S) => {
           const c = S.cards.find((x) => x.id === card.id);
           if (c) { delete c.lease; c.col = "listo"; }
@@ -417,9 +426,9 @@ async function runSwarm(opts = {}) {
     if (testCmd) {
       const t0 = Date.now();
       const t2 = await execShell(testCmd, wtPath);
-      logDebug({ src: "swarm", op: "test_post", card: card.id, runner: runner.spec, ok: t2.ok, ms: Date.now() - t0, ...(t2.ok ? {} : { error: t2.out.slice(-200) }) });
+      logDebug({ src: "swarm", op: "test_post", hiveId, card: card.id, runner: runner.spec, ok: t2.ok, ms: Date.now() - t0, ...(t2.ok ? {} : { error: t2.out.slice(-200) }) });
       if (!t2.ok) {
-        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, msg: `Tests fallaron tras rebase en ${branch}. Rama conservada.` });
+        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, hiveId, msg: `Tests fallaron tras rebase en ${branch}. Rama conservada.` });
         updatePlan((S) => {
           const c = S.cards.find((x) => x.id === card.id);
           if (c) { delete c.lease; c.col = "listo"; }
@@ -436,8 +445,8 @@ async function runSwarm(opts = {}) {
     if (+ahead.stdout > 0) {
       const mg = await execGit(["merge", "--ff-only", branch], repoRoot);
       if (!mg.ok) {
-        logDebug({ src: "swarm", op: "merge", card: card.id, runner: runner.spec, ok: false, ms: Date.now() - mergeStart, error: mg.out });
-        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, msg: `No se pudo integrar ${branch} en ${baseBranch}: ${mg.out}` });
+        logDebug({ src: "swarm", op: "merge", hiveId, card: card.id, runner: runner.spec, ok: false, ms: Date.now() - mergeStart, error: mg.out });
+        appendBoard({ kind: "hold", card: card.id, runner: runner.spec, hiveId, msg: `No se pudo integrar ${branch} en ${baseBranch}: ${mg.out}` });
         updatePlan((S) => {
           const c = S.cards.find((x) => x.id === card.id);
           if (c) { delete c.lease; c.col = "listo"; }
@@ -462,8 +471,8 @@ async function runSwarm(opts = {}) {
       }
     });
     stats.completed++;
-    logDebug({ src: "swarm", op: "merge", card: card.id, runner: runner.spec, tier: card.tier || "medio", ok: true, ms: Date.now() - mergeStart });
-    appendBoard({ kind: "merge", card: card.id, runner: runner.spec, msg: `Integrada en ${baseBranch} (${card.title})` });
+    logDebug({ src: "swarm", op: "merge", hiveId, card: card.id, runner: runner.spec, tier: card.tier || "medio", ok: true, ms: Date.now() - mergeStart });
+    appendBoard({ kind: "merge", card: card.id, runner: runner.spec, hiveId, msg: `Integrada en ${baseBranch} (${card.title})` });
     log(`✓ [${card.id}] integrada por ${runner.spec}`);
   }
 
@@ -499,14 +508,14 @@ async function runSwarm(opts = {}) {
       const wt0 = Date.now();
       const wt = await prepareWorktree(repoRoot, card.id, { reuse: Boolean(handoff?.hadChanges) });
       wtPath = wt.wtPath; branch = wt.branch;
-      logDebug({ src: "swarm", op: "worktree_create", card: card.id, runner: runner.spec, ok: true, ms: Date.now() - wt0, meta: { reused: wt.reused } });
+      logDebug({ src: "swarm", op: "worktree_create", hiveId, card: card.id, runner: runner.spec, ok: true, ms: Date.now() - wt0, meta: { reused: wt.reused } });
 
       const { plan } = readPlan();
       const prompt = buildWorkerPrompt({
         card,
         plan,
         repoRoot,
-        boardEntries: readBoard({ limit: 40 }),
+        boardEntries: readBoard({ limit: 40, hiveId }),
         testCmd,
         handoff,
       });
@@ -521,12 +530,14 @@ async function runSwarm(opts = {}) {
         logFile,
         timeoutMs,
         activeChildren,
+        hiveId,
       });
 
       const isQuota = !res.ok && runners.isQuotaError(res.tail, res.code);
       logDebug({
         src: "swarm",
         op: "worker_run",
+        hiveId,
         card: card.id,
         runner: runner.spec,
         tier: card.tier || "medio",
@@ -543,7 +554,7 @@ async function runSwarm(opts = {}) {
       }
 
       // ¿El trabajador levantó un HOLD o movió la tarjeta a Por definir?
-      const holdsNow = activeHolds();
+      const holdsNow = activeHolds(null, { hiveId });
       const latestCard = readPlan().plan.cards.find((x) => x.id === card.id);
       if (holdsNow.some((h) => h.card === card.id) || latestCard?.col === "definir") {
         updatePlan((S) => {
@@ -560,6 +571,7 @@ async function runSwarm(opts = {}) {
       // Conserva el avance parcial del worktree y cede la tarjeta a otro CLI del MISMO tier.
       if (!res.ok && isQuota) {
         const cd = runners.markCooldown(runner.spec, { output: res.tail, reason: "quota" });
+        await runners.refreshQuotas({ force: true }).catch(() => {});
         const exClis = exhaustedClisByCard.get(card.id) || new Set();
         exClis.add(runner.cli);
         exhaustedClisByCard.set(card.id, exClis);
@@ -585,6 +597,7 @@ async function runSwarm(opts = {}) {
           kind: "quota",
           card: card.id,
           runner: runner.spec,
+          hiveId,
           msg: `Sin cuota (cooldown ${cd.minutes} min). Cediendo al siguiente CLI del tier ${card.tier || "medio"}${hadChanges ? " conservando avance parcial" : ""}.`,
         });
         updatePlan((S) => {
@@ -600,14 +613,14 @@ async function runSwarm(opts = {}) {
       // Otro fallo / timeout
       if (!res.ok) {
         const why = res.timedOut ? `timeout (${Math.round(timeoutMs / 60000)}m)` : `exit ${res.code}`;
-        appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: `Falló (${why}). Log: ${path.relative(repoRoot, logFile)}` });
+        appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Falló (${why}). Log: ${path.relative(repoRoot, logFile)}` });
         updatePlan((S) => {
           const c = S.cards.find((x) => x.id === card.id);
           if (c) { delete c.lease; c.col = "listo"; }
         });
         await cleanupWorktree(repoRoot, wtPath, branch, true);
         handoffByCard.delete(card.id);
-        const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried], minQuotaPct, allowFallbackTier: false });
+        const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried], minQuotaPct, allowFallbackTier: false, hiveId });
         if (alt && tried.size < 2) {
           stats.retried++;
           log(`↻ [${card.id}] falló en ${runner.spec} (${why}); reintentando con ${alt.spec}`);
@@ -623,7 +636,7 @@ async function runSwarm(opts = {}) {
       handoffByCard.delete(card.id);
       await enqueueMerge({ card, runner, wtPath, branch });
     } catch (err) {
-      appendBoard({ kind: "error", card: card.id, runner: runner.spec, msg: err.message });
+      appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: err.message });
       updatePlan((S) => {
         const c = S.cards.find((x) => x.id === card.id);
         if (c && c.col === "curso") { delete c.lease; c.col = "listo"; }
@@ -641,9 +654,9 @@ async function runSwarm(opts = {}) {
   const runningPromises = new Set();
   try {
     while (!stopping) {
-      releaseExpiredLeases(timeoutMs);
+      releaseExpiredLeases(timeoutMs, hiveId);
       const { plan } = readPlan();
-      const holds = activeHolds();
+      const holds = activeHolds(null, { hiveId });
       const inFlightCards = [...workers.keys()].map((id) => plan.cards.find((c) => c.id === id)).filter(Boolean);
       const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards, holds, allowUnscoped, failedCards });
 
@@ -655,9 +668,9 @@ async function runSwarm(opts = {}) {
         const tier = c.tier || "medio";
         const exclude = [...(triedByCard.get(c.id) || [])];
         const excludeClis = [...(exhaustedClisByCard.get(c.id) || [])];
-        const pick = runners.pickRunner(tier, { exclude, excludeClis, inFlight, minQuotaPct, allowFallbackTier: false });
+        const pick = runners.pickRunner(tier, { exclude, excludeClis, inFlight, minQuotaPct, allowFallbackTier: false, hiveId });
         if (!pick) {
-          appendBoard({ kind: "quota", card: c.id, msg: `Sin runners con cuota suficiente en el tier "${tier}" (en cooldown o < ${minQuotaPct ?? rData.minQuotaPct}%)` });
+          appendBoard({ kind: "quota", card: c.id, hiveId, msg: `Sin runners con cuota suficiente en el tier "${tier}" (en cooldown o < ${minQuotaPct ?? rData.minQuotaPct}%)` });
           continue;
         }
         inFlight[pick.spec] = (inFlight[pick.spec] || 0) + 1;
@@ -678,11 +691,11 @@ async function runSwarm(opts = {}) {
     process.removeListener("SIGINT", onStop);
     process.removeListener("SIGTERM", onStop);
     syncState(false);
-    logDebug({ src: "swarm", op: "swarm_total", ok: stats.failed === 0, ms: Date.now() - Date.parse(startedAt), meta: { ...stats, maxParallel, baseBranch } });
-    appendBoard({ kind: "info", agent: "swarm", msg: `Colmena finalizada (${stats.completed} completadas, ${stats.merges} integradas, ${stats.failed} fallidas, ${stats.retried} reintentos)` });
+    logDebug({ src: "swarm", op: "swarm_total", hiveId, ok: stats.failed === 0, ms: Date.now() - Date.parse(startedAt), meta: { ...stats, maxParallel, baseBranch } });
+    appendBoard({ kind: "info", agent: "swarm", hiveId, msg: `Orquestación finalizada (${stats.completed} completadas, ${stats.merges} integradas, ${stats.failed} fallidas, ${stats.retried} reintentos)` });
   }
 
-  log(`\nColmena terminada · ${stats.completed} completadas · ${stats.merges} integradas · ${stats.failed} fallidas · ${stats.retried} reintentos`);
+  log(`\nOrquestación terminada · ${stats.completed} completadas · ${stats.merges} integradas · ${stats.failed} fallidas · ${stats.retried} reintentos`);
   return { ok: stats.failed === 0, stats };
 }
 

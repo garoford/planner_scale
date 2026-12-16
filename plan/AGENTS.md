@@ -12,7 +12,7 @@ desde la raíz del proyecto.
 - `cli.js`: lee y cambia el plan con lock atómico, valida cada cambio.
 - `runners.js` + `swarm.js`: barrido de CLIs y ejecución paralela en git worktrees.
 - `server.js` + `index.html`: la página, `node plan/server.js` → http://localhost:5171 (`PORT` para cambiarlo).
-  Se actualiza sola cuando cambia `plan.json` o el estado de la colmena.
+  Se actualiza sola cuando cambia `plan.json` o el estado de Orquestación.
 - `vendor/mermaid.min.js` y `vendor/gsap/` (animaciones de la página): no los toques.
 
 ## CLI (`node plan/cli.js …`)
@@ -24,17 +24,19 @@ desde la raíz del proyecto.
 - `plan "Nombre"`: crea un plan.
 - `adjuntar <id> "ruta" […]`: png, jpg, gif, webp, avif o PDF. `limpiar`: borra adjuntos huérfanos.
 - `validar`: después de editar el JSON a mano.
-- Colmena y runners:
-  - `runners [--raw]`: muestra los niveles (`alto`, `medio`, `bajo`), cuotas y CLIs sin clasificar; con `--raw` muestra el inventario bruto completo.
+- Orquestación y runners:
+  - `orquestacion "Nombre" [cli:modelo] [--plan id] [--max N] [--test "cmd"] [--resumen "…"]`: crea un grupo de orquestación independiente con su cerebro, paralelismo propuesto y resumen de confirmación.
+  - `runners [--raw] [--grupo id]`: muestra los niveles (`alto`, `medio`, `bajo`) en orden de prioridad, puntajes, cuotas y CLIs sin clasificar; con `--raw` muestra el inventario bruto completo.
   - `scan`: vuelve a barrer CLIs y modelos de la máquina (no clasifica niveles).
+  - `rank [--grupo id] [--alto-pct 80] [--medio-pct 50]`: clasifica y ordena los modelos de los CLIs autenticados según el Intelligence Index de `artificialanalysis.ai/leaderboards/models`.
   - `quota [--min <pct>]`: consulta uso/cuota real de cada CLI y marca el umbral mínimo (por defecto 15%).
-  - `classify '{"alto":[…],"medio":[…],"bajo":[…]}'`: clasifica en una sola llamada TODOS los modelos de TODOS los CLIs autenticados.
-  - `tier <alto|medio|bajo> [--add] <cli:modelo> […]`: asigna o añade modelos a un nivel (`clear` lo vacía).
+  - `classify '{"alto":[…],"medio":[…],"bajo":[…]}' [--grupo id]`: sobrescribe manualmente los niveles y su orden de prioridad.
+  - `tier <alto|medio|bajo> [--add] [--grupo id] <cli:modelo> […]`: asigna o añade modelos a un nivel en orden de prioridad (`clear` lo vacía).
   - `cooldown <cli:modelo> [min]` · `ready <cli:modelo>`: pausa o reactiva un runner.
-  - `board [--limit N]` · `post <info|contract|discovery|hold|unhold|error> "msg" [--tarjeta cN]`
-  - `hold [cN] "motivo"` · `unhold [cN]`: detiene o libera una tarjeta o toda la colmena.
-  - `swarm [--plan <id>] [--max N] [--min-quota 15] [--test "cmd"] [--dry-run]`: lanza la ejecución paralela multi-CLI.
-  - `debug [--stats] [--errores] [--tarjeta cN] [--limit N] [--limpiar]`: tiempos, cuellos de botella y errores.
+  - `board [--limit N] [--grupo id]` · `post <info|contract|discovery|hold|unhold|error> "msg" [--tarjeta cN] [--grupo id]`
+  - `hold [cN] "motivo" [--grupo id]` · `unhold [cN] [--grupo id]`: detiene o libera una tarjeta o todo el grupo.
+  - `swarm [--grupo id] [--plan <id>] [--max N] [--min-quota 15] [--test "cmd"] [--dry-run]`: lanza la ejecución paralela multi-CLI.
+  - `debug [--stats] [--errores] [--tarjeta cN] [--grupo id] [--limit N] [--limpiar]`: tiempos, cuellos de botella y errores.
 
 Fases, áreas, flujos y el nombre del proyecto se editan en `plan.json`: escribe a un `.tmp`, haz rename y
 ejecuta `validar`. Ids nuevos: siguiente número del prefijo. Fechas: `YYYY-MM-DD`.
@@ -73,18 +75,19 @@ Si el resumen dice «Plan vacío»:
 
 Trabajo nuevo: `nueva`, no lo hagas sin registrar. Dudas: `nota <id> "Duda: …"` y pregunta.
 
-## Ejecución en paralelo (colmena multi-CLI)
+## Orquestación en paralelo (multi-CLI por grupos)
+- **Grupos independientes:** cada grupo de orquestación tiene su propio cerebro, niveles (`alto`/`medio`/`bajo`), configuración de ejecución, pausas, tablero y registro. Usa `--grupo <id>` (o la variable `PLANNER_HIVE` que reciben automáticamente el cerebro y sus ejecutores).
 - **No te limites a tu propio CLI:** al orquestar un plan, aprovecha **todos** los CLIs con autenticación activa que aparecen en `plan/data/runners.json` ejecutando `node plan/cli.js swarm` (en vez de lanzar solo subagentes de tu propia sesión).
-- **Primera orquestación (clasificación completa de TODOS los CLIs):**
-  1. Ejecuta `node plan/cli.js runners --raw` (no re-escanees en cada ejecución).
-  2. Si falta clasificar algún CLI autenticado o sus modelos, clasifica **todos los modelos encontrados de todos los CLIs con auth** en una sola llamada con `node plan/cli.js classify '{"alto":[…],"medio":[…],"bajo":[…]}'`.
-- **Revisión de cuotas antes de asignar:** ejecuta `node plan/cli.js quota` antes de lanzar la colmena. Nunca asignes trabajo a un modelo sin cuota o con cuota muy baja (por defecto se omiten los que están debajo de 15%).
+- **Clasificación por ranking (Artificial Analysis):**
+  1. Ejecuta `node plan/cli.js rank` (con `--grupo <id>` si aplica) para clasificar y ordenar automáticamente los modelos autenticados según el Intelligence Index de `artificialanalysis.ai/leaderboards/models` (`alto` ≥80% del líder, `medio` 50–80%, `bajo` <50%; ante empate de puntaje prioriza el CLI nativo del proveedor). Los modelos sin puntaje en el ranking se omiten y pueden añadirse a mano con `tier` o `classify`.
+  2. El orden dentro de cada nivel (`#1`, `#2`, `#3`…) es estricto: la orquestación envía las tareas al modelo mejor posicionado con cuota suficiente en ese nivel y solo salta al siguiente dentro del mismo nivel cuando se agota su cuota o entra en cooldown.
+- **Revisión de cuotas antes de asignar:** ejecuta `node plan/cli.js quota` antes de lanzar la orquestación. Los modelos sin cuota o debajo del umbral mínimo (por defecto 15%) se omiten automáticamente y se pasa al siguiente en el ranking del mismo nivel.
 - **Configuración eficiente por tarjeta:** al dejar tarjetas en `listo`, define:
   - `--tier alto|medio|bajo`: `alto` para arquitectura, contratos, seguridad y primer ejemplo de cada patrón; `medio` para módulos que siguen un patrón ya hecho; `bajo` para tareas mecánicas.
   - `--effort bajo|medio|alto|max`: ajusta el nivel de razonamiento del modelo según la dificultad real de esa tarjeta (p. ej., un modelo de tier `alto` en una tarea directa puede ir con `--effort bajo` o `medio`; un problema complejo o de concurrencia con `--effort alto` o `max`).
   - `--deps c1,c2`: tarjetas previas obligatorias.
   - `--scope ruta1,ruta2`: archivos o carpetas que la tarjeta posee en exclusiva (Single Owner). Dos tarjetas con `scope` solapado no corren a la vez; las disjuntas corren en paralelo en git worktrees aislados y un integrador único las fusiona una por una.
-- **Relevo en caliente por cuota (mismo tier):** si un agente se queda sin tokens/cuota a mitad de una tarjeta, la colmena guarda su avance parcial en el worktree, pone ese runner en cooldown y cede automáticamente la misma tarjeta al siguiente CLI con cuota **dentro del mismo tier** (`alto` → otro `alto`, `medio` → otro `medio`, `bajo` → otro `bajo`).
+- **Relevo en caliente por cuota (mismo tier):** si un agente se queda sin tokens/cuota a mitad de una tarjeta, el orquestador guarda su avance parcial en el worktree, pone ese runner en cooldown y cede automáticamente la misma tarjeta al siguiente CLI con cuota **dentro del mismo tier** (`alto` → otro `alto`, `medio` → otro `medio`, `bajo` → otro `bajo`).
 - **Bloqueos y contratos:** si falta una decisión o hay un bloqueo, usa `hold <id> "motivo"` y detente sin improvisar; publica contratos o hallazgos útiles para las siguientes olas con `post contract "…" --tarjeta <id>`.
 
 ## Esquema de plan.json

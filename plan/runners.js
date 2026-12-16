@@ -1,8 +1,9 @@
 #!/usr/bin/env node
-// Escáner bruto de CLIs de agentes + registro de clasificación (alto/medio/bajo) + circuit breaker de cuotas.
+// Escáner bruto de CLIs de agentes + clasificación por ranking (Artificial Analysis) + circuit breaker de cuotas.
 // Sin dependencias: solo Node estándar.
 //   node plan/runners.js scan [--quiet]       detecta CLIs instalados y sus modelos (sin clasificar)
-//   node plan/runners.js list [--raw]         muestra estado de tiers y cuotas (o modelos brutos)
+//   node plan/runners.js rank                 clasifica y ordena tiers según artificialanalysis.ai/leaderboards/models
+//   node plan/runners.js list [--raw]         muestra estado de tiers, ranking y cuotas (o modelos brutos)
 //   node plan/runners.js tier <nivel> <spec…> clasifica specs (<cli>:<modelo>) en alto|medio|bajo
 //   node plan/runners.js cooldown <spec> [min] [--motivo "…"]
 //   node plan/runners.js ready <spec>
@@ -15,6 +16,9 @@ const { DATA_DIR, TIERS, EFFORTS, normEffort, logDebug } = require("./store");
 const RUNNERS_FILE = process.env.PLANNER_RUNNERS || path.join(DATA_DIR, "runners.json");
 const HOME = os.homedir();
 const DEFAULT_MIN_QUOTA_PCT = 15;
+const LEADERBOARD_URL = "https://artificialanalysis.ai/leaderboards/models";
+const DEFAULT_ALTO_PCT = 80;
+const DEFAULT_MEDIO_PCT = 50;
 const EFFORT_TO_EN = { bajo: "low", medio: "medium", alto: "high", max: "max" };
 
 function execAsync(bin, args, timeoutMs = 4500) {
@@ -322,15 +326,33 @@ async function probeAgy() {
 
 /* ---------- Persistencia de runners.json ---------- */
 
+function emptyTiers() {
+  return { alto: [], medio: [], bajo: [] };
+}
+
+function cleanTiersObj(obj) {
+  const out = emptyTiers();
+  for (const t of TIERS) {
+    out[t] = Array.isArray(obj?.[t]) ? obj[t].filter((spec) => parseSpec(spec).cli !== "pi") : [];
+  }
+  return out;
+}
+
 function defaultData() {
   return {
     version: 1,
     scannedAt: null,
     quotaCheckedAt: null,
+    rankedAt: null,
+    rankingSource: "",
+    rankingLeader: null,
+    rankingCutoffs: null,
     minQuotaPct: DEFAULT_MIN_QUOTA_PCT,
     classified: false,
     clis: [],
-    tiers: { alto: [], medio: [], bajo: [] },
+    tiers: emptyTiers(),
+    groupTiers: {},
+    rankings: {},
     state: {},
   };
 }
@@ -340,8 +362,16 @@ function readRunners() {
     const d = JSON.parse(fs.readFileSync(RUNNERS_FILE, "utf8"));
     // Descarta Pi de los inventarios guardados por versiones anteriores.
     d.clis = (d.clis || []).filter((c) => c.id !== "pi");
-    d.tiers ||= { alto: [], medio: [], bajo: [] };
-    for (const t of TIERS) d.tiers[t] = Array.isArray(d.tiers[t]) ? d.tiers[t].filter((spec) => parseSpec(spec).cli !== "pi") : [];
+    d.tiers = cleanTiersObj(d.tiers);
+    const gt = {};
+    if (d.groupTiers && typeof d.groupTiers === "object") {
+      for (const [gid, tobj] of Object.entries(d.groupTiers)) {
+        if (gid && tobj && typeof tobj === "object") gt[gid] = cleanTiersObj(tobj);
+      }
+    }
+    d.groupTiers = gt;
+    d.rankings ||= {};
+    for (const spec of Object.keys(d.rankings)) if (parseSpec(spec).cli === "pi") delete d.rankings[spec];
     d.state ||= {};
     for (const spec of Object.keys(d.state)) if (parseSpec(spec).cli === "pi") delete d.state[spec];
     if (typeof d.minQuotaPct !== "number") d.minQuotaPct = DEFAULT_MIN_QUOTA_PCT;
@@ -350,6 +380,39 @@ function readRunners() {
     return d;
   } catch {
     return defaultData();
+  }
+}
+
+function getTiersForGroup(d, hiveId = "") {
+  const gid = String(hiveId || "").trim();
+  if (gid && d.groupTiers && d.groupTiers[gid]) return d.groupTiers[gid];
+  return d.tiers || emptyTiers();
+}
+
+function isClassifiedForGroup(d, hiveId = "") {
+  const tiers = getTiersForGroup(d, hiveId);
+  return Boolean(TIERS.some((t) => (tiers[t] || []).length > 0));
+}
+
+function initGroupTiers(hiveId) {
+  const gid = String(hiveId || "").trim();
+  if (!gid) return readRunners();
+  const d = readRunners();
+  d.groupTiers ||= {};
+  if (!d.groupTiers[gid]) {
+    d.groupTiers[gid] = cleanTiersObj(d.tiers);
+    writeRunners(d);
+  }
+  return d;
+}
+
+function deleteGroupTiers(hiveId) {
+  const gid = String(hiveId || "").trim();
+  if (!gid) return;
+  const d = readRunners();
+  if (d.groupTiers && Object.hasOwn(d.groupTiers, gid)) {
+    delete d.groupTiers[gid];
+    writeRunners(d);
   }
 }
 
@@ -401,11 +464,17 @@ async function scan() {
     version: 1,
     scannedAt: new Date().toISOString(),
     quotaCheckedAt: new Date().toISOString(),
+    rankedAt: prev.rankedAt || null,
+    rankingSource: prev.rankingSource || "",
+    rankingLeader: prev.rankingLeader || null,
+    rankingCutoffs: prev.rankingCutoffs || null,
     minQuotaPct: prev.minQuotaPct ?? DEFAULT_MIN_QUOTA_PCT,
     scanMs: Date.now() - t0,
     classified: prev.classified,
     clis: found,
     tiers: prev.tiers,
+    groupTiers: prev.groupTiers || {},
+    rankings: prev.rankings || {},
     state: prev.state,
   };
   logDebug({ src: "scan", op: "scan_total", ok: true, ms: next.scanMs, meta: { clis: found.length, models: found.reduce((n, c) => n + c.models.length, 0) } });
@@ -462,8 +531,9 @@ function quotaForSpec(d, spec) {
 }
 
 // Informe de cobertura: qué CLIs autenticados y cuántos modelos faltan por clasificar.
-function unclassifiedReport(d) {
-  const assigned = new Set(TIERS.flatMap((t) => d.tiers[t] || []).map((s) => parseSpec(s).spec));
+function unclassifiedReport(d, { hiveId = "" } = {}) {
+  const tiers = getTiersForGroup(d, hiveId);
+  const assigned = new Set(TIERS.flatMap((t) => tiers[t] || []).map((s) => parseSpec(s).spec));
   const missingClis = [];
   const missingModels = [];
   for (const c of d.clis || []) {
@@ -479,7 +549,268 @@ function unclassifiedReport(d) {
   return { assignedCount: assigned.size, missingClis, missingModelsCount: missingModels.length, missingModels };
 }
 
-/* ---------- Clasificación (la hace la IA en su primera orquestación o el usuario) ---------- */
+/* ---------- Ranking externo (Artificial Analysis Intelligence Index) ---------- */
+
+function isNativeCliForModel(cliId, model) {
+  const clean = String(model || "").replace(/^[^/]+\//, "").trim();
+  switch (cliId) {
+    case "claude": return /^(claude|opus|sonnet|haiku|fable)\b/i.test(clean);
+    case "codex": return /^(gpt|o[1-9]|codex)\b/i.test(clean);
+    case "gemini":
+    case "agy": return /^(gemini|gemma)\b/i.test(clean);
+    case "grok": return /^grok\b/i.test(clean);
+    default: return false;
+  }
+}
+
+function extractInitialModels(html) {
+  const chunks = [];
+  const re = /self\.__next_f\.push\(\[1,"([\s\S]*?)"\]\)/g;
+  let m;
+  while ((m = re.exec(html))) {
+    try { chunks.push(JSON.parse('"' + m[1] + '"')); } catch {}
+  }
+  const full = chunks.join("");
+  const marker = '"initialModels":[';
+  const idx = full.indexOf(marker);
+  if (idx < 0) throw new Error("No se encontró la tabla de modelos en artificialanalysis.ai.");
+  const start = idx + '"initialModels":'.length;
+  let depth = 0, inStr = false, esc = false, end = -1;
+  for (let i = start; i < full.length; i++) {
+    const ch = full[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+    } else {
+      if (ch === '"') inStr = true;
+      else if (ch === "[") depth++;
+      else if (ch === "]") {
+        depth--;
+        if (depth === 0) { end = i + 1; break; }
+      }
+    }
+  }
+  if (end < 0) throw new Error("Datos de ranking incompletos en artificialanalysis.ai.");
+  const all = JSON.parse(full.slice(start, end));
+  const ranked = all.filter((x) => typeof x?.intelligenceIndex === "number" && Number.isFinite(x.intelligenceIndex) && x.release?.slug);
+  if (!ranked.length) throw new Error("El leaderboard no contiene puntajes de Intelligence Index.");
+  ranked.sort((a, b) => b.intelligenceIndex - a.intelligenceIndex);
+  return { models: ranked, leader: ranked[0] };
+}
+
+async function fetchLeaderboard({ timeoutMs = 15000 } = {}) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+  try {
+    const res = await fetch(LEADERBOARD_URL, {
+      signal: ctrl.signal,
+      headers: {
+        "User-Agent": "planner_scale/1.0",
+        Accept: "text/html,application/xhtml+xml",
+      },
+    });
+    if (!res.ok) throw new Error(`artificialanalysis.ai respondió HTTP ${res.status}`);
+    const html = await res.text();
+    return extractInitialModels(html);
+  } catch (err) {
+    if (err?.name === "AbortError") throw new Error("Tiempo agotado al consultar artificialanalysis.ai.");
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildSlugIndex(models) {
+  const bySlug = new Map();
+  for (const x of models) {
+    const slug = String(x.release.slug).toLowerCase();
+    if (!bySlug.has(slug)) bySlug.set(slug, []);
+    bySlug.get(slug).push({
+      slug,
+      name: x.name || x.release.name || slug,
+      suffix: String(x.suffix || ""),
+      score: x.intelligenceIndex,
+    });
+  }
+  for (const list of bySlug.values()) list.sort((a, b) => b.score - a.score);
+  return bySlug;
+}
+
+function candidateSlugs(baseModel) {
+  const clean = String(baseModel || "").replace(/^[^/]+\//, "").trim().toLowerCase();
+  const toSlug = (s) => s.replace(/[._\s]+/g, "-").replace(/-+/g, "-").replace(/^-|-$/g, "");
+  const raw = toSlug(clean);
+  if (!raw) return [];
+  const expand = (s) => {
+    const out = [s];
+    const pForm = s.replace(/(\d)p(\d)/g, "$1-$2");
+    if (pForm !== s) out.push(pForm);
+    const vForm = s.replace(/\bv(\d)(\d)(?!\d)/g, "v$1-$2");
+    if (vForm !== s) out.push(vForm);
+    return out;
+  };
+  const baseForms = [raw];
+  const stripped = raw.replace(/-(?:20\d{6}|\d{4}|preview|latest)$/g, "");
+  if (stripped && stripped !== raw) baseForms.push(stripped);
+  const noOneZero = stripped.replace(/-1-0$/, "");
+  if (noOneZero && noOneZero !== stripped) baseForms.push(noOneZero);
+  return uniq(baseForms.flatMap(expand));
+}
+
+function pickVariantForEffort(variants, effort) {
+  if (!variants || !variants.length) return null;
+  if (!effort) return variants[0]; // sin sufijo de esfuerzo: toma la capacidad máxima del modelo
+  const tokenOf = (v) => v.suffix.toLowerCase().split(/[,\s(]/)[0];
+  const exact = variants.find((v) => tokenOf(v) === effort);
+  if (exact) return exact;
+  const fallbacks = {
+    max: ["xhigh", "high"],
+    xhigh: ["max", "high"],
+    high: ["xhigh", "medium"],
+    medium: ["high", "low"],
+    low: ["non-reasoning", "medium"],
+  };
+  for (const fb of fallbacks[effort] || []) {
+    const hit = variants.find((v) => tokenOf(v) === fb);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function matchModelToLeaderboard(cliId, model, bySlug) {
+  const clean = String(model || "").replace(/^[^/]+\//, "").trim();
+  if (!clean || clean === "default") return null;
+
+  const effMatch = clean.match(/-(max|xhigh|high|medium|low)$/i);
+  const effort = effMatch ? effMatch[1].toLowerCase() : "";
+  const base = effort ? clean.slice(0, -effMatch[0].length) : clean;
+
+  // Alias oficiales de Claude Code (opus / sonnet / haiku) → versión líder de esa familia en el ranking
+  if (cliId === "claude" && /^(opus|sonnet|haiku)$/i.test(base)) {
+    const prefix = `claude-${base.toLowerCase()}-`;
+    let bestVariants = null;
+    let bestTop = -1;
+    for (const [slug, variants] of bySlug.entries()) {
+      if (slug.startsWith(prefix) && variants[0].score > bestTop) {
+        bestTop = variants[0].score;
+        bestVariants = variants;
+      }
+    }
+    const hit = pickVariantForEffort(bestVariants, effort);
+    if (!hit) return null;
+    return {
+      score: Math.round(hit.score * 10) / 10,
+      rawScore: hit.score,
+      matched: hit.name,
+      slug: hit.slug,
+      native: true,
+    };
+  }
+
+  for (const slug of candidateSlugs(base)) {
+    const variants = bySlug.get(slug);
+    if (!variants) continue;
+    const hit = pickVariantForEffort(variants, effort);
+    if (!hit) continue;
+    return {
+      score: Math.round(hit.score * 10) / 10,
+      rawScore: hit.score,
+      matched: hit.name,
+      slug: hit.slug,
+      native: isNativeCliForModel(cliId, clean),
+    };
+  }
+  return null;
+}
+
+async function rankFromLeaderboard({ altoPct = DEFAULT_ALTO_PCT, medioPct = DEFAULT_MEDIO_PCT, timeoutMs = 15000, hiveId = "" } = {}) {
+  const t0 = Date.now();
+  const gid = String(hiveId || "").trim();
+  let d = readRunners();
+  if (!d.scannedAt || !d.clis.length) d = await scan();
+
+  const { models, leader } = await fetchLeaderboard({ timeoutMs });
+  const bySlug = buildSlugIndex(models);
+  const leaderScore = leader.intelligenceIndex;
+  const altoMin = leaderScore * (altoPct / 100);
+  const medioMin = leaderScore * (medioPct / 100);
+
+  const rankings = {};
+  const buckets = { alto: [], medio: [], bajo: [] };
+  const unmatched = [];
+
+  for (const cli of d.clis || []) {
+    if (cli.auth === false) continue;
+    for (const model of cli.models || []) {
+      const spec = `${cli.id}:${model}`;
+      const match = matchModelToLeaderboard(cli.id, model, bySlug);
+      if (!match) {
+        unmatched.push(spec);
+        continue;
+      }
+      rankings[spec] = {
+        score: match.score,
+        matched: match.matched,
+        slug: match.slug,
+        native: match.native,
+      };
+      const tier = match.rawScore >= altoMin ? "alto" : match.rawScore >= medioMin ? "medio" : "bajo";
+      const q = quotaForSpec(d, spec);
+      buckets[tier].push({
+        spec,
+        rawScore: match.rawScore,
+        native: match.native,
+        quotaPct: typeof q?.remainingPct === "number" ? q.remainingPct : -1,
+      });
+    }
+  }
+
+  const byRank = (a, b) => {
+    if (Math.abs(b.rawScore - a.rawScore) >= 0.05) return b.rawScore - a.rawScore;
+    if (a.native !== b.native) return a.native ? -1 : 1;
+    if (b.quotaPct !== a.quotaPct) return b.quotaPct - a.quotaPct;
+    return a.spec.localeCompare(b.spec);
+  };
+
+  const rankedTiers = emptyTiers();
+  for (const t of TIERS) {
+    buckets[t].sort(byRank);
+    rankedTiers[t] = buckets[t].map((x) => x.spec);
+  }
+  if (gid) {
+    d.groupTiers ||= {};
+    d.groupTiers[gid] = rankedTiers;
+    // Si todavía no había clasificación base global, también la inicializamos para futuros grupos
+    if (!d.classified) d.tiers = cleanTiersObj(rankedTiers);
+  } else {
+    d.tiers = rankedTiers;
+  }
+  d.rankings = rankings;
+  d.rankedAt = new Date().toISOString();
+  d.rankingSource = LEADERBOARD_URL;
+  d.rankingLeader = { name: leader.name, score: Math.round(leaderScore * 10) / 10 };
+  d.rankingCutoffs = {
+    altoPct,
+    medioPct,
+    altoMin: Math.round(altoMin * 10) / 10,
+    medioMin: Math.round(medioMin * 10) / 10,
+  };
+  writeRunners(d);
+
+  const matchedCount = Object.keys(rankings).length;
+  logDebug({
+    src: "rank",
+    op: "artificial_analysis",
+    hiveId: gid,
+    ok: true,
+    ms: Date.now() - t0,
+    meta: { matched: matchedCount, unmatched: unmatched.length, alto: rankedTiers.alto.length, medio: rankedTiers.medio.length, bajo: rankedTiers.bajo.length },
+  });
+  return { data: d, tiers: rankedTiers, matched: matchedCount, unmatched, leader: d.rankingLeader };
+}
+
+/* ---------- Clasificación manual o desde ranking ---------- */
 
 function parseSpec(spec) {
   const s = String(spec || "").trim();
@@ -504,22 +835,26 @@ function normalizeSpecList(d, specs) {
   return out;
 }
 
-function setTier(tier, specs, { append = false } = {}) {
+function setTier(tier, specs, { append = false, hiveId = "" } = {}) {
   if (!TIERS.includes(tier)) throw new Error(`Nivel "${tier}" inválido (usa: alto, medio, bajo)`);
   const d = readRunners();
+  const gid = String(hiveId || "").trim();
+  const target = gid ? (d.groupTiers[gid] ||= cleanTiersObj(d.tiers)) : d.tiers;
   if (specs.length === 1 && specs[0] === "clear") {
-    d.tiers[tier] = [];
+    target[tier] = [];
   } else {
     const next = normalizeSpecList(d, specs);
-    d.tiers[tier] = append ? uniq([...(d.tiers[tier] || []), ...next]) : next;
+    target[tier] = append ? uniq([...(target[tier] || []), ...next]) : next;
   }
   return writeRunners(d);
 }
 
-function setAllTiers(tiersObj) {
+function setAllTiers(tiersObj, { hiveId = "" } = {}) {
   const d = readRunners();
+  const gid = String(hiveId || "").trim();
+  const target = gid ? (d.groupTiers[gid] ||= cleanTiersObj(d.tiers)) : d.tiers;
   for (const t of TIERS) {
-    if (Array.isArray(tiersObj[t])) d.tiers[t] = normalizeSpecList(d, tiersObj[t]);
+    if (Array.isArray(tiersObj[t])) target[t] = normalizeSpecList(d, tiersObj[t]);
   }
   return writeRunners(d);
 }
@@ -591,19 +926,23 @@ function markRunResult(spec, { ok, durationMs }) {
   return writeRunners(d);
 }
 
-function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = false, inFlight = {}, minQuotaPct = null } = {}) {
+function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = false, inFlight = {}, minQuotaPct = null, hiveId = "" } = {}) {
   const d = readRunners();
   if (expireCooldowns(d)) writeRunners(d);
   const cliMap = new Map(d.clis.map((c) => [c.id, c]));
   const excluded = new Set(exclude.map((s) => parseSpec(s).spec));
   const exclClis = new Set(excludeClis.filter(Boolean));
   const threshold = minQuotaPct != null ? Number(minQuotaPct) : (d.minQuotaPct ?? DEFAULT_MIN_QUOTA_PCT);
+  const tiers = getTiersForGroup(d, hiveId);
   const order = allowFallbackTier
     ? (tier === "bajo" ? ["bajo", "medio", "alto"] : tier === "medio" ? ["medio", "alto"] : ["alto"])
     : [tier];
 
   for (const t of order) {
-    const base = (d.tiers[t] || [])
+    // El orden del array tiers[t] es el ranking estricto de prioridad (#1, #2, #3…).
+    // Siempre usa el modelo mejor posicionado con cuota disponible y salta al siguiente
+    // dentro del mismo tier únicamente cuando se agota su cuota o entra en cooldown.
+    const eligible = (tiers[t] || [])
       .map((raw) => parseSpec(raw))
       .filter((p) => {
         if (excluded.has(p.spec)) return false;
@@ -615,30 +954,13 @@ function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = 
         if (q && !q.payAsYouGo && q.remainingPct < threshold) return false;
         return true;
       });
-    // Si algún CLI se quedó sin cuota en esta tarjeta, prioriza OTRO CLI del mismo tier
-    const preferOtherCli = exclClis.size ? base.filter((p) => !exclClis.has(p.cli)) : base;
-    const pool = preferOtherCli.length ? preferOtherCli : base;
-    const candidates = pool.sort((a, b) => {
-      // 1. Reparte entre CLIs menos cargados en este instante
-      const ia = inFlight[a.spec] || 0, ib = inFlight[b.spec] || 0;
-      if (ia !== ib) return ia - ib;
-      const ca = Object.entries(inFlight).filter(([k]) => k.startsWith(a.cli + ":")).reduce((s, [, v]) => s + v, 0);
-      const cb = Object.entries(inFlight).filter(([k]) => k.startsWith(b.cli + ":")).reduce((s, [, v]) => s + v, 0);
-      if (ca !== cb) return ca - cb;
-      // 2. Prioriza runners con más cuota conocida cuando hay diferencia clara (>20%)
-      const qa = quotaForSpec(d, a.spec)?.remainingPct;
-      const qb = quotaForSpec(d, b.spec)?.remainingPct;
-      if (typeof qa === "number" && typeof qb === "number" && Math.abs(qa - qb) >= 20) return qb - qa;
-      // 3. Menos ejecuciones acumuladas y menos reciente
-      const sa = d.state[a.spec] || { runs: 0, lastUsed: "" };
-      const sb = d.state[b.spec] || { runs: 0, lastUsed: "" };
-      if ((sa.runs || 0) !== (sb.runs || 0)) return (sa.runs || 0) - (sb.runs || 0);
-      return String(sa.lastUsed || "").localeCompare(String(sb.lastUsed || ""));
-    });
-    if (candidates.length) {
-      const pick = candidates[0];
+    // Si algún CLI se quedó sin cuota a mitad de esta tarjeta, prioriza otro CLI manteniendo el orden del ranking
+    const preferOtherCli = exclClis.size ? eligible.filter((p) => !exclClis.has(p.cli)) : eligible;
+    const pool = preferOtherCli.length ? preferOtherCli : eligible;
+    if (pool.length) {
+      const pick = pool[0];
       const q = quotaForSpec(d, pick.spec);
-      return { ...pick, tier: t, cliObj: cliMap.get(pick.cli), quota: q };
+      return { ...pick, tier: t, cliObj: cliMap.get(pick.cli), quota: q, ranking: d.rankings?.[pick.spec] || null };
     }
   }
   return null;
@@ -718,23 +1040,32 @@ function buildCommand(cliObj, model, prompt, { effort = "" } = {}) {
 
 /* ---------- Salida legible para consola / agentes ---------- */
 
-function formatSummary(d, { raw = false } = {}) {
+function formatSummary(d, { raw = false, hiveId = "" } = {}) {
   const lines = [];
   if (!d.clis.length) {
     return "Sin CLIs detectados. Ejecuta: node plan/cli.js scan";
   }
+  const tiers = getTiersForGroup(d, hiveId);
+  const classified = isClassifiedForGroup(d, hiveId);
   const totalModels = d.clis.reduce((n, c) => n + (c.models || []).length, 0);
-  const unc = unclassifiedReport(d);
+  const unc = unclassifiedReport(d, { hiveId });
   const threshold = d.minQuotaPct ?? DEFAULT_MIN_QUOTA_PCT;
-  lines.push(`# Runners · escaneado ${(d.scannedAt || "nunca").slice(0, 16).replace("T", " ")} · cuotas ${(d.quotaCheckedAt || "nunca").slice(11, 16) || "nunca"} · ${d.clis.length} CLIs, ${totalModels} modelos · cuota mín ${threshold}%`);
-
-  if (unc.missingClis.length || (!d.classified && totalModels > 0)) {
-    lines.push(`\n⚠ Cobertura incompleta: ${unc.missingModelsCount} modelos sin clasificar${unc.missingClis.length ? ` (CLIs autenticados sin ningún modelo clasificado: ${unc.missingClis.join(", ")})` : ""}.`);
-    lines.push(`  Clasifica TODOS los modelos de TODOS los CLIs en una sola llamada: node plan/cli.js classify '{"alto":[...],"medio":[...],"bajo":[...]}'`);
+  const rankInfo = d.rankedAt ? ` · ranking ${d.rankedAt.slice(0, 16).replace("T", " ")}` : "";
+  const grpInfo = hiveId ? ` · grupo ${hiveId}` : "";
+  lines.push(`# Runners${grpInfo} · escaneado ${(d.scannedAt || "nunca").slice(0, 16).replace("T", " ")} · cuotas ${(d.quotaCheckedAt || "nunca").slice(11, 16) || "nunca"}${rankInfo} · ${d.clis.length} CLIs, ${totalModels} modelos · cuota mín ${threshold}%`);
+  if (d.rankingLeader && d.rankingCutoffs) {
+    lines.push(`  Artificial Analysis · líder ${d.rankingLeader.name} (${d.rankingLeader.score}) · alto ≥${d.rankingCutoffs.altoMin} · medio ≥${d.rankingCutoffs.medioMin}`);
   }
 
-  if (!d.classified || raw) {
-    lines.push(d.classified ? "\n## Inventario bruto (CLIs y modelos)" : "\n## Inventario bruto (sin clasificar)");
+  if (!classified && totalModels > 0) {
+    lines.push(`\n⚠ Sin clasificar todavía (${unc.missingModelsCount} modelos detectados).`);
+    lines.push(`  Clasifica automáticamente por ranking con: node plan/cli.js rank${hiveId ? " --grupo " + hiveId : ""}`);
+  } else if (unc.missingClis.length) {
+    lines.push(`\n⚠ CLIs autenticados sin modelos en el ranking: ${unc.missingClis.join(", ")} (puedes añadirlos a mano con 'tier' o 'classify').`);
+  }
+
+  if (!classified || raw) {
+    lines.push(classified ? "\n## Inventario bruto (CLIs y modelos)" : "\n## Inventario bruto (sin clasificar)");
     for (const c of d.clis) {
       lines.push(`- ${c.id} (${c.name} · bin: ${c.bin} · ${c.auth ? "auth ok" : "sin auth"} · ${c.version || ""})`);
       if (c.quota?.length) {
@@ -744,21 +1075,24 @@ function formatSummary(d, { raw = false } = {}) {
     }
   }
 
-  if (d.classified) {
-    lines.push("\n## Tiers clasificados");
+  if (classified) {
+    lines.push("\n## Tiers por orden de prioridad (#1 = preferido con cuota)");
     for (const t of TIERS) {
-      const items = (d.tiers[t] || []).map((spec) => {
+      const items = (tiers[t] || []).map((spec, idx) => {
         const st = d.state[spec];
         const q = quotaForSpec(d, spec);
+        const rk = d.rankings?.[spec];
+        const scoreTag = rk ? ` [${rk.score}]` : "";
         const qTag = q ? ` · ${q.remainingPct}%` : "";
+        const prefix = `#${idx + 1} ${spec}${scoreTag}`;
         if (st && st.status === "cooldown" && st.cooldownUntil) {
           const until = st.cooldownUntil.slice(11, 16) + " UTC";
-          return `${spec} (cooldown hasta ${until})`;
+          return `${prefix} (cooldown hasta ${until})`;
         }
         if (q && !q.payAsYouGo && q.remainingPct < threshold) {
-          return `${spec} (cuota baja ${q.remainingPct}% < ${threshold}%, omitido)`;
+          return `${prefix} (cuota baja ${q.remainingPct}% < ${threshold}%, omitido)`;
         }
-        return `${spec} (ready${qTag}${st && st.runs ? ` · ${st.runs} usos` : ""})`;
+        return `${prefix} (ready${qTag}${st && st.runs ? ` · ${st.runs} usos` : ""})`;
       });
       lines.push(`- ${t.padEnd(5)}: ${items.length ? items.join(" · ") : "(vacío)"}`);
     }
@@ -779,6 +1113,12 @@ if (require.main === module) {
       } else {
         console.log(formatSummary(d, { raw: true }));
       }
+      return;
+    }
+    if (cmd === "rank") {
+      const res = await rankFromLeaderboard();
+      console.log(`✓ Ranking actualizado (${res.matched} modelos clasificados, ${res.unmatched.length} sin puntaje omitidos · líder ${res.leader.name} ${res.leader.score})`);
+      console.log(formatSummary(res.data));
       return;
     }
     if (cmd === "list") {
@@ -808,15 +1148,16 @@ if (require.main === module) {
       console.log(`✓ ${parseSpec(spec).spec} marcado como ready`);
       return;
     }
-    console.error("Comandos: scan, list [--raw], tier <alto|medio|bajo> <cli:modelo>…, cooldown, ready");
+    console.error("Comandos: scan, rank, list [--raw], tier <alto|medio|bajo> <cli:modelo>…, cooldown, ready");
     process.exit(1);
   })().catch((e) => { console.error("✗ " + e.message); process.exit(1); });
 }
 
 module.exports = {
-  RUNNERS_FILE, DEFAULT_MIN_QUOTA_PCT,
+  RUNNERS_FILE, DEFAULT_MIN_QUOTA_PCT, LEADERBOARD_URL, DEFAULT_ALTO_PCT, DEFAULT_MEDIO_PCT,
   scan, refreshQuotas, quotaForSpec, unclassifiedReport,
-  readRunners, writeRunners,
+  fetchLeaderboard, rankFromLeaderboard, isNativeCliForModel, matchModelToLeaderboard,
+  readRunners, writeRunners, getTiersForGroup, isClassifiedForGroup, initGroupTiers, deleteGroupTiers,
   parseSpec, setTier, setAllTiers,
   isQuotaError, parseCooldownMs, markCooldown, markReady, markRunResult, pickRunner,
   buildCommand, formatSummary,

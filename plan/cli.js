@@ -17,11 +17,12 @@
 //   node plan/cli.js validar             comprueba el plan (referencias, columnas, dependencias, ciclos…)
 //   node plan/cli.js set <id> <campo> "valor"   cambia un campo (title, area, phase, priority, tier, depends, scope…)
 //
-// Colmena (ejecución paralela, tablero compartido y runners):
-//   node plan/cli.js colmena "Nombre" [cli:modelo]   crea un grupo con su cerebro en el servidor local
+// Orquestación (grupos, ejecución paralela, tablero compartido y runners):
+//   node plan/cli.js orquestacion "Nombre" [cli:modelo] [--plan id] [--max N] [--test "cmd"] [--resumen "…"]   crea un grupo con su cerebro y configuración
 //   node plan/cli.js scan                barrido bruto de CLIs instalados y modelos (sin clasificar)
-//   node plan/cli.js runners [--raw]     estado de tiers/cuotas (o inventario bruto para clasificar)
-//   node plan/cli.js tier <alto|medio|bajo> <cli:modelo>…   clasifica modelos en un nivel (o "clear")
+//   node plan/cli.js rank [--grupo id]   clasifica y ordena tiers según Artificial Analysis
+//   node plan/cli.js runners [--raw] [--grupo id]   estado de tiers/cuotas (o inventario bruto)
+//   node plan/cli.js tier <alto|medio|bajo> <cli:modelo>… [--grupo id]   clasifica modelos en un nivel (o "clear")
 //   node plan/cli.js cooldown <cli:modelo> [min]            marca un runner en pausa por cuota
 //   node plan/cli.js ready <cli:modelo>                     reactiva un runner en cooldown
 //   node plan/cli.js board [--limit 30] [--tarjeta c7]      muestra el muro append-only y holds activos
@@ -154,17 +155,33 @@ const flag = (name) => { const i = args.indexOf("--" + name); return i < 0 ? und
 
 // Comandos que no modifican plan.json directamente (runners, board, swarm)
 async function handleSwarmCommands() {
-  if (cmd === "colmena") {
+  if (cmd === "orquestacion" || cmd === "grupo" || cmd === "colmena") {
+    const planId = flag("plan") || "";
+    const maxArg = flag("max");
+    const testCmd = flag("test") || "";
+    const resumen = flag("resumen") || flag("brief") || flag("nota") || "";
     const [name, spec] = args;
     const role = "brain";
     const port = Number(process.env.PORT) || 5171;
+    const maxParallel = maxArg != null && !Number.isNaN(Number(maxArg)) ? Math.max(1, Math.min(12, Math.round(Number(maxArg)))) : 3;
+    const config = { plan: planId, maxParallel, testCmd };
+    const initialMessage = resumen || (maxArg != null || planId || testCmd
+      ? `Grupo listo para orquestar con **${maxParallel} agente${maxParallel === 1 ? "" : "s"} en paralelo**${planId ? ` (plan \`${planId}\`)` : ""}${testCmd ? ` y prueba \`${testCmd}\`` : ""}.\n\n¿Confirmas que inicie la ejecución?`
+      : "");
     const response = await fetch(`http://127.0.0.1:${port}/api/chats`, {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ projectDir: __dirname, role, name, ...(spec ? runners.parseSpec(spec) : {}) }),
+      body: JSON.stringify({
+        projectDir: __dirname,
+        role,
+        name,
+        config,
+        ...(initialMessage ? { initialMessage } : {}),
+        ...(spec ? runners.parseSpec(spec) : {}),
+      }),
     });
     if (!response.ok) die(await response.text());
     const { agent } = await response.json();
-    console.log(`Orquestación · ${agent.name} (${agent.cli}:${agent.model})`);
+    console.log(`Orquestación · ${agent.name} (${agent.cli}:${agent.model}) · grupo ${agent.hiveId} · paralelo ${agent.config?.maxParallel ?? maxParallel}`);
     return true;
   }
   if (cmd === "scan") {
@@ -179,31 +196,50 @@ async function handleSwarmCommands() {
     }
     return true;
   }
+  if (cmd === "rank") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
+    const altoArg = flag("alto-pct");
+    const medioArg = flag("medio-pct");
+    const altoPct = altoArg != null ? Number(altoArg) : runners.DEFAULT_ALTO_PCT;
+    const medioPct = medioArg != null ? Number(medioArg) : runners.DEFAULT_MEDIO_PCT;
+    if (Number.isNaN(altoPct) || Number.isNaN(medioPct) || medioPct <= 0 || altoPct <= medioPct || altoPct > 100) {
+      die("--alto-pct y --medio-pct deben cumplir 0 < medio < alto <= 100");
+    }
+    const res = await runners.rankFromLeaderboard({ altoPct, medioPct, hiveId });
+    console.log(`✓ Ranking Artificial Analysis aplicado${hiveId ? " en grupo " + hiveId : ""} (${res.matched} modelos clasificados, ${res.unmatched.length} sin puntaje omitidos · líder ${res.leader.name} ${res.leader.score})`);
+    console.log(runners.formatSummary(res.data, { hiveId }));
+    return true;
+  }
   if (cmd === "runners") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const raw = args.includes("--raw");
     let d = runners.readRunners();
     if (!d.scannedAt) d = await runners.scan();
-    console.log(runners.formatSummary(d, { raw }));
+    console.log(runners.formatSummary(d, { raw, hiveId }));
     return true;
   }
   if (cmd === "tier") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const append = args.includes("--add");
     const clean = args.filter((a) => a !== "--add");
     const [nivel, ...specs] = clean;
-    if (!nivel || !specs.length) die("uso: tier <alto|medio|bajo> [--add] <cli:modelo>… (o clear)");
-    const d = runners.setTier(nivel, specs, { append });
-    console.log(`✓ tier ${nivel}: ${d.tiers[nivel].join(", ") || "(vacío)"}`);
+    if (!nivel || !specs.length) die("uso: tier <alto|medio|bajo> [--add] [--grupo id] <cli:modelo>… (o clear)");
+    const d = runners.setTier(nivel, specs, { append, hiveId });
+    const tiers = runners.getTiersForGroup(d, hiveId);
+    console.log(`✓ tier ${nivel}${hiveId ? " (" + hiveId + ")" : ""}: ${tiers[nivel].join(", ") || "(vacío)"}`);
     return true;
   }
   if (cmd === "classify") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const file = flag("file");
     const rawJson = file ? fs.readFileSync(file, "utf8") : args.join(" ");
-    if (!rawJson.trim()) die("uso: classify '{\"alto\":[...],\"medio\":[...],\"bajo\":[...]}' o --file ruta.json");
+    if (!rawJson.trim()) die("uso: classify '{\"alto\":[...],\"medio\":[...],\"bajo\":[...]}' [--grupo id] o --file ruta.json");
     let obj;
     try { obj = JSON.parse(rawJson); } catch { die("JSON inválido en classify"); }
-    const d = runners.setAllTiers(obj);
-    const unc = runners.unclassifiedReport(d);
-    console.log(`✓ clasificación guardada · alto:${d.tiers.alto.length} · medio:${d.tiers.medio.length} · bajo:${d.tiers.bajo.length}`);
+    const d = runners.setAllTiers(obj, { hiveId });
+    const tiers = runners.getTiersForGroup(d, hiveId);
+    const unc = runners.unclassifiedReport(d, { hiveId });
+    console.log(`✓ clasificación guardada${hiveId ? " (" + hiveId + ")" : ""} · alto:${tiers.alto.length} · medio:${tiers.medio.length} · bajo:${tiers.bajo.length}`);
     if (unc.missingClis.length) console.log(`⚠ CLIs autenticados aún sin ningún modelo clasificado: ${unc.missingClis.join(", ")}`);
     return true;
   }
@@ -239,18 +275,19 @@ async function handleSwarmCommands() {
     return true;
   }
   if (cmd === "board") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const limit = +(flag("limit") || 30);
     const cardId = flag("tarjeta") || "";
     const kind = flag("tipo") || "";
-    const entries = readBoard({ limit, card: cardId, kind });
-    const holds = activeHolds();
+    const entries = readBoard({ limit, card: cardId, kind, hiveId });
+    const holds = activeHolds(null, { hiveId });
     if (holds.length) {
       console.log("# Holds activos");
       holds.forEach((h) => console.log(`  - [${h.card || "GLOBAL"}] ${h.msg || "(sin motivo)"} (${h.ts.slice(0, 16).replace("T", " ")})`));
       console.log("");
     }
     if (!entries.length) { console.log("Tablero vacío."); return true; }
-    console.log(`# Tablero (últimos ${entries.length})`);
+    console.log(`# Tablero${hiveId ? " (" + hiveId + ")" : ""} (últimos ${entries.length})`);
     for (const e of entries) {
       const who = [e.card, e.runner || e.agent].filter(Boolean).join(" · ");
       console.log(`  - ${e.ts.slice(11, 19)} [${e.kind}]${who ? ` (${who})` : ""} ${e.msg}`);
@@ -258,28 +295,31 @@ async function handleSwarmCommands() {
     return true;
   }
   if (cmd === "post") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const cardId = flag("tarjeta") || "";
     const agent = flag("agente") || "";
     const runner = flag("runner") || "";
     const [kind, msg] = args;
-    if (!kind || !msg) die(`uso: post <${[...BOARD_KINDS].join("|")}> "mensaje" [--tarjeta cN]`);
+    if (!kind || !msg) die(`uso: post <${[...BOARD_KINDS].join("|")}> "mensaje" [--tarjeta cN] [--grupo id]`);
     if (!BOARD_KINDS.has(kind)) die(`tipo "${kind}" inválido (${[...BOARD_KINDS].join(", ")})`);
-    const e = appendBoard({ kind, card: cardId, agent, runner, msg });
+    const e = appendBoard({ kind, card: cardId, agent, runner, msg, hiveId });
     console.log(`✓ publicado [${e.kind}]${cardId ? " " + cardId : ""}: ${e.msg}`);
     return true;
   }
   if (cmd === "hold") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const hasCard = args.length >= 2 && /^c\d+$/i.test(args[0]);
     const cardId = hasCard ? args[0] : "";
     const msg = hasCard ? args.slice(1).join(" ") : args.join(" ");
-    if (!msg.trim()) die('uso: hold [cN] "motivo"');
-    const e = appendBoard({ kind: "hold", card: cardId, msg });
+    if (!msg.trim()) die('uso: hold [cN] "motivo" [--grupo id]');
+    const e = appendBoard({ kind: "hold", card: cardId, msg, hiveId });
     console.log(`✓ HOLD activo [${cardId || "GLOBAL"}]: ${e.msg}`);
     return true;
   }
   if (cmd === "unhold") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const cardId = args[0] && /^c\d+$/i.test(args[0]) ? args[0] : "";
-    appendBoard({ kind: "unhold", card: cardId, msg: cardId ? `Hold liberado en ${cardId}` : "Holds liberados" });
+    appendBoard({ kind: "unhold", card: cardId, msg: cardId ? `Hold liberado en ${cardId}` : "Holds liberados", hiveId });
     console.log(`✓ HOLD liberado [${cardId || "GLOBAL"}]`);
     return true;
   }
@@ -289,9 +329,10 @@ async function handleSwarmCommands() {
     return true;
   }
   if (cmd === "debug") {
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     if (args.includes("--limpiar") || args.includes("--clear")) {
-      clearDebug();
-      console.log("✓ Log de debug limpiado (plan/data/debug.jsonl)");
+      clearDebug({ hiveId });
+      console.log(`✓ Log de debug limpiado${hiveId ? " (" + hiveId + ")" : ""} (plan/data/debug.jsonl)`);
       return true;
     }
     const fmtMs = (ms) => (ms >= 60000 ? (ms / 60000).toFixed(1) + "m" : ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : ms + "ms");
@@ -301,7 +342,7 @@ async function handleSwarmCommands() {
     const src = flag("src") || "";
     const onlyErrors = args.includes("--errores") || args.includes("--errors");
     const showStats = args.includes("--stats") || (!onlyErrors && !cardId && !op && !src && !args.includes("--raw"));
-    const all = readDebug({ limit: 0, card: cardId, op, src, onlyErrors });
+    const all = readDebug({ limit: 0, card: cardId, op, src, hiveId, onlyErrors });
     if (!all.length) {
       console.log("Log de debug vacío (plan/data/debug.jsonl).");
       return true;
@@ -565,7 +606,7 @@ function writeAndWarn(S) {
         console.error("✗ Problemas:\n  - " + p.join("\n  - ")); process.exit(1);
       }
       default:
-        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, runners, tier, classify, quota, cooldown, ready, board, post, hold, unhold, colmena, swarm, debug`);
+        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, rank, runners, tier, classify, quota, cooldown, ready, board, post, hold, unhold, orquestacion, swarm, debug`);
     }
   });
   recordCli(true, "", createdCardId ? { card: createdCardId } : {});

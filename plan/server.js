@@ -108,38 +108,55 @@ function readLogRange(file, offset = 0) {
   }
 }
 
+function queryParam(reqUrl, key) {
+  const qs = String(reqUrl || "").split("?")[1] || "";
+  return new URLSearchParams(qs).get(key) || "";
+}
+
 function chatsPayload() {
   const store = chat.readChats();
   const st = readSwarmState();
+  const r = runners.readRunners();
   const hives = store.agents.filter(a => a.role === "brain").map(a => {
     const running = Boolean(st.running && st.hiveId === a.hiveId);
     const executors = running ? Object.values(st.workers || {}) : [];
     const active = new Set(executors.map(w => w.cardId));
     const recent = listLogs(a.hiveId).filter(l => !active.has(l.cardId));
-    return { id: a.hiveId, brainId: a.id, name: a.name, running, executors, recent };
+    const tiers = runners.getTiersForGroup(r, a.hiveId);
+    const tiersCount = ["alto", "medio", "bajo"].reduce((n, t) => n + (tiers[t] || []).length, 0);
+    const holdsCount = activeHolds(null, { hiveId: a.hiveId }).length;
+    return { id: a.hiveId, brainId: a.id, name: a.name, config: a.config, running, executors, recent, tiersCount, holdsCount };
   });
   return { agents: store.agents, consults: store.agents.filter(a => a.role === "consult"), hives };
 }
 
-function swarmPayload() {
+function swarmPayload(requestedHiveId = "") {
   const chats = chatsPayload();
   const r = runners.readRunners();
-  const dbg = readDebug({ limit: 0 });
+  const st = readSwarmState();
+  const hiveIds = new Set(chats.hives.map(h => h.id));
+  const hiveId = requestedHiveId && hiveIds.has(requestedHiveId)
+    ? requestedHiveId
+    : (st.running && st.hiveId && hiveIds.has(st.hiveId) ? st.hiveId : chats.hives[0]?.id || "");
+  const effectiveTiers = runners.getTiersForGroup(r, hiveId);
+  const effectiveClassified = runners.isClassifiedForGroup(r, hiveId);
+  const dbg = readDebug({ limit: 0, hiveId });
   const quotaBySpec = {};
   for (const t of ["alto", "medio", "bajo"]) {
-    for (const spec of r.tiers?.[t] || []) {
+    for (const spec of effectiveTiers[t] || []) {
       const q = runners.quotaForSpec(r, spec);
       if (q) quotaBySpec[spec] = q;
     }
   }
   return {
-    runners: r,
+    hiveId,
+    runners: { ...r, tiers: effectiveTiers, classified: effectiveClassified },
     quotaBySpec,
-    unclassified: runners.unclassifiedReport(r),
-    board: readBoard({ limit: 80 }),
-    holds: activeHolds(),
-    state: readSwarmState(),
-    logs: [...listLogs(), ...chats.hives.flatMap(h => h.recent)].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)),
+    unclassified: runners.unclassifiedReport(r, { hiveId }),
+    board: readBoard({ limit: 80, hiveId }),
+    holds: activeHolds(null, { hiveId }),
+    state: st,
+    logs: hiveId ? listLogs(hiveId) : listLogs(),
     chats,
     debug: { stats: summarizeDebug(dbg), events: dbg.slice(-60) },
   };
@@ -208,35 +225,52 @@ http
 
     /* ---------- API Debug y tiempos ---------- */
     if (url === "/api/debug" && req.method === "GET") {
-      const entries = readDebug({ limit: 0 });
+      const hiveId = queryParam(req.url, "grupo");
+      const entries = readDebug({ limit: 0, hiveId });
       return send(res, 200, JSON.stringify({ stats: summarizeDebug(entries), events: entries.slice(-120) }), "application/json");
     }
     if (url === "/api/debug" && req.method === "DELETE") {
-      clearDebug();
+      const hiveId = queryParam(req.url, "grupo");
+      clearDebug({ hiveId });
       broadcastSwarm();
       return send(res, 200, JSON.stringify({ cleared: true }), "application/json");
     }
 
-    /* ---------- API Colmena ---------- */
+    /* ---------- API Orquestación ---------- */
     if (url === "/api/swarm" && req.method === "GET") {
-      return send(res, 200, JSON.stringify(swarmPayload()), "application/json");
+      return send(res, 200, JSON.stringify(swarmPayload(queryParam(req.url, "grupo"))), "application/json");
     }
 
     if (url === "/api/swarm/scan" && req.method === "POST") {
       try {
+        const hiveId = queryParam(req.url, "grupo");
         await runners.scan();
         broadcastSwarm();
-        return send(res, 200, JSON.stringify(swarmPayload()), "application/json");
+        return send(res, 200, JSON.stringify(swarmPayload(hiveId)), "application/json");
       } catch (err) {
         return send(res, 500, err.message || "No se pudo escanear");
       }
     }
 
+    if (url === "/api/swarm/rank" && req.method === "POST") {
+      try {
+        const bodyTxt = await readBody(req, 1e5);
+        const body = bodyTxt ? JSON.parse(bodyTxt) : {};
+        const hiveId = String(body?.hiveId || queryParam(req.url, "grupo") || "").trim();
+        const result = await runners.rankFromLeaderboard({ hiveId });
+        broadcastSwarm();
+        return send(res, 200, JSON.stringify({ ...swarmPayload(hiveId), rankResult: { matched: result.matched, unmatched: result.unmatched.length, leader: result.leader } }), "application/json");
+      } catch (err) {
+        return send(res, 502, err.message || "No se pudo consultar el ranking de Artificial Analysis");
+      }
+    }
+
     if (url === "/api/swarm/quota" && req.method === "POST") {
       try {
+        const hiveId = queryParam(req.url, "grupo");
         await runners.refreshQuotas({ force: true });
         broadcastSwarm();
-        return send(res, 200, JSON.stringify(swarmPayload()), "application/json");
+        return send(res, 200, JSON.stringify(swarmPayload(hiveId)), "application/json");
       } catch (err) {
         return send(res, 500, err.message || "No se pudieron consultar las cuotas");
       }
@@ -244,10 +278,11 @@ http
 
     if (url === "/api/swarm/tiers" && req.method === "PUT") {
       try {
-        const data = JSON.parse(await readBody(req, 5e5));
-        runners.setAllTiers(data || {});
+        const data = JSON.parse(await readBody(req, 5e5)) || {};
+        const hiveId = String(data.hiveId || queryParam(req.url, "grupo") || "").trim();
+        runners.setAllTiers(data.tiers || data, { hiveId });
         broadcastSwarm();
-        return send(res, 200, JSON.stringify(swarmPayload()), "application/json");
+        return send(res, 200, JSON.stringify(swarmPayload(hiveId)), "application/json");
       } catch (err) {
         return send(res, 400, err.message || "Tiers inválidos");
       }
@@ -255,11 +290,12 @@ http
 
     if (url === "/api/swarm/ready" && req.method === "POST") {
       try {
-        const data = JSON.parse(await readBody(req, 1e5));
+        const data = JSON.parse(await readBody(req, 1e5)) || {};
         if (!data?.spec) return send(res, 400, "Falta spec");
+        const hiveId = String(data.hiveId || queryParam(req.url, "grupo") || "").trim();
         runners.markReady(data.spec);
         broadcastSwarm();
-        return send(res, 200, JSON.stringify(swarmPayload()), "application/json");
+        return send(res, 200, JSON.stringify(swarmPayload(hiveId)), "application/json");
       } catch (err) {
         return send(res, 400, err.message || "Error al reactivar runner");
       }
@@ -267,13 +303,14 @@ http
 
     if (url === "/api/swarm/post" && req.method === "POST") {
       try {
-        const data = JSON.parse(await readBody(req, 1e5));
+        const data = JSON.parse(await readBody(req, 1e5)) || {};
         const kind = BOARD_KINDS.has(data?.kind) ? data.kind : "info";
         const msg = String(data?.msg || "").trim();
+        const hiveId = String(data?.hiveId || queryParam(req.url, "grupo") || "").trim();
         if (!msg && kind !== "unhold") return send(res, 400, "Escribe un mensaje");
-        appendBoard({ kind, card: String(data?.card || "").trim(), agent: "usuario", msg: msg || "Hold liberado" });
+        appendBoard({ kind, card: String(data?.card || "").trim(), hiveId, agent: "usuario", msg: msg || "Pausa levantada" });
         broadcastSwarm();
-        return send(res, 200, JSON.stringify(swarmPayload()), "application/json");
+        return send(res, 200, JSON.stringify(swarmPayload(hiveId)), "application/json");
       } catch (err) {
         return send(res, 400, err.message || "No se pudo publicar");
       }
@@ -282,16 +319,28 @@ http
     if (url === "/api/swarm/start" && req.method === "POST") {
       try {
         const st = readSwarmState();
-        if (st.running) return send(res, 409, "La colmena ya está en ejecución.");
-        const r = runners.readRunners();
-        if (!r.classified) return send(res, 400, "Clasifica primero al menos un modelo en alto, medio o bajo.");
+        if (st.running) return send(res, 409, "Ya hay una ejecución de orquestación en curso.");
         const opts = JSON.parse((await readBody(req, 1e5)) || "{}");
-        const args = [path.join(ROOT, "swarm.js")];
         const hives = chatsPayload().hives;
-        if (opts.hiveId && !hives.some(h => h.id === opts.hiveId)) return send(res, 400, "Colmena desconocida.");
-        if (!opts.hiveId && hives.length > 1) return send(res, 400, "Elige una colmena.");
-        const hiveId = opts.hiveId || hives[0]?.id || chat.createAgent({ role: "brain" }).hiveId;
-        args.push("--grupo", hiveId);
+        if (opts.hiveId && !hives.some(h => h.id === opts.hiveId)) return send(res, 400, "Grupo de orquestación desconocido.");
+        if (!opts.hiveId && hives.length > 1) return send(res, 400, "Elige un grupo de orquestación.");
+        const created = !opts.hiveId && !hives.length ? chat.createAgent({ role: "brain" }) : null;
+        const hiveId = opts.hiveId || hives[0]?.id || created.hiveId;
+        const r = runners.readRunners();
+        if (!runners.isClassifiedForGroup(r, hiveId)) {
+          return send(res, 400, "Clasifica primero los modelos de este grupo (pulsa Ordenar por ranking o asigna un nivel).");
+        }
+        const hiveObj = hives.find(h => h.id === hiveId);
+        if (hiveObj) {
+          chat.updateAgent(hiveObj.brainId, {
+            config: {
+              plan: opts.plan || "",
+              maxParallel: opts.maxParallel || 3,
+              testCmd: opts.testCmd || "",
+            },
+          });
+        }
+        const args = [path.join(ROOT, "swarm.js"), "--grupo", hiveId];
         if (opts.plan) args.push("--plan", String(opts.plan));
         if (opts.maxParallel) args.push("--max", String(opts.maxParallel));
         if (opts.timeoutMin) args.push("--timeout", String(opts.timeoutMin));
@@ -300,16 +349,16 @@ http
         const child = spawn(process.execPath, args, { cwd: path.resolve(ROOT, ".."), detached: true, stdio: "ignore" });
         child.unref();
         setTimeout(broadcastSwarm, 250);
-        return send(res, 202, JSON.stringify({ started: true, pid: child.pid }), "application/json");
+        return send(res, 202, JSON.stringify({ started: true, pid: child.pid, hiveId }), "application/json");
       } catch (err) {
-        return send(res, 500, err.message || "No se pudo iniciar la colmena");
+        return send(res, 500, err.message || "No se pudo iniciar la orquestación");
       }
     }
 
     if (url === "/api/swarm/stop" && req.method === "POST") {
       const st = readSwarmState();
-      const hiveId = new URLSearchParams(req.url.split("?")[1]).get("grupo");
-      if (hiveId && hiveId !== st.hiveId) return send(res, 409, "Esta colmena ya no está en ejecución.");
+      const hiveId = queryParam(req.url, "grupo");
+      if (hiveId && hiveId !== st.hiveId) return send(res, 409, "Este grupo ya no está en ejecución.");
       if (!st.running || !st.pid) return send(res, 200, JSON.stringify({ stopped: true }), "application/json");
       try { process.kill(st.pid, "SIGTERM"); } catch {}
       setTimeout(broadcastSwarm, 300);

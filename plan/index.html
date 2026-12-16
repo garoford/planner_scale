@@ -556,12 +556,14 @@ input.lane-name:focus { background: var(--surface); box-shadow: 0 0 0 2px var(--
 .card-meta .lease-tag { color: var(--run); font-weight: 600; }
 .drop-mark { height: 3px; border-radius: 2px; background: var(--accent); margin: -1px 2px; flex: none; }
 
-/* Colmena: runners, ejecución en paralelo y tablero compartido */
+/* Orquestación: grupos, runners, ejecución en paralelo y tablero compartido */
 .swarm { display: grid; grid-template-columns: minmax(0,1fr); gap: 16px; max-width: 1240px; align-content: start; }
 .swarm-bar {
   display: grid; grid-template-columns: minmax(150px, 1fr) minmax(130px, 170px) minmax(180px, 2fr) auto; align-items: end; gap: 10px 12px;
   padding: 12px 14px; background: var(--surface); border: 1px solid var(--line); border-radius: 10px;
 }
+.hive-bar-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.hive-bar-row sl-select { flex: 1; min-width: 200px; }
 .swarm-bar .field { min-width: 0; gap: 4px; }
 .swarm-bar .field.grow { min-width: 0; }
 .swarm-why { grid-column: 1 / -1; margin: -2px 0 0; font-size: 12.5px; color: var(--ink-2); text-align: right; }
@@ -617,7 +619,12 @@ main[data-w="s"] .swarm-bar { grid-template-columns: minmax(0, 1fr); }
   display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
   padding: 3px 0; font-size: 13px;
 }
+.runner-pos { min-width: 22px; font-size: 12px; font-weight: 600; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .runner-spec { font: 12.5px/1.3 ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; color: var(--ink); overflow-wrap: anywhere; }
+.runner-score { font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.rank-meta { font-size: 12.5px; color: var(--ink-2); line-height: 1.45; font-variant-numeric: tabular-nums; }
+.rank-meta a { color: var(--ink); text-decoration: underline; text-underline-offset: 2px; }
+.rank-meta a:hover { color: var(--accent); }
 .runner-st { font-size: 12px; color: var(--ink-2); margin-left: auto; font-variant-numeric: tabular-nums; }
 .runner-st.is-ok { color: var(--ok-ink); font-weight: 550; }
 .runner-st.is-cd { color: var(--danger-ink); font-weight: 550; }
@@ -929,8 +936,8 @@ sl-button[hidden], sl-icon-button[hidden], sl-input[hidden] { display: none !imp
 @media (pointer: coarse) { .dock-roster .roster-row, .dock-rail .rail-act { min-height: 44px; } }
 .hive-wrap { position: relative; }
 .hive-wrap + .hive-wrap { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 8px; }
-.hive-wrap + .hive-wrap > .hive-delete { top: 8px; }
-.hive-wrap .hive summary { padding-right: 38px; min-height: 36px; }
+.hive-wrap + .hive-wrap > .hive-delete, .hive-wrap + .hive-wrap > .hive-open { top: 8px; }
+.hive-wrap .hive summary { padding-right: 72px; min-height: 36px; }
 .hive summary { display: flex; align-items: center; gap: 6px; list-style: none; }
 .hive summary::-webkit-details-marker { display: none; }
 .hive summary sl-icon { font-size: 16px; flex: none; color: var(--ink-2); }
@@ -938,10 +945,14 @@ sl-button[hidden], sl-icon-button[hidden], sl-input[hidden] { display: none !imp
 .hive-children { margin-left: 15px; padding-left: 8px; border-left: 1px solid color-mix(in srgb, var(--ink-3) 40%, transparent); }
 .dock:not(.rail-off) .dock-empty [data-new-agent] { display: none; }
 .hive .roster-item .roster-row { padding-right: 36px; }
-.hive-delete, .hive .roster-del {
+.hive-open, .hive-delete, .hive .roster-del {
   position: absolute; right: 0; width: 34px; height: 34px; opacity: 1; display: grid; place-items: center;
   border: 0; background: transparent; border-radius: 7px; color: var(--ink-3);
 }
+.hive-open { right: 34px; top: 0; color: var(--ink-2); }
+.hive-open:hover { color: var(--ink); background: var(--hover); }
+.hive-open[aria-current="true"] { color: var(--accent); background: var(--accent-soft); }
+.hive-open:focus-visible, .hive-delete:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .hive-delete { top: 0; }
 .hive-delete:hover, .hive .roster-del:hover { color: var(--danger-ink); background: var(--hover); }
 .dock-roster button:disabled { opacity: .4; cursor: not-allowed; }
@@ -1019,8 +1030,9 @@ sl-button[hidden], sl-icon-button[hidden], sl-input[hidden] { display: none !imp
 .roster-item:hover .when, .roster-item:has(.roster-del:focus-visible) .when { visibility: hidden; }
 @media (pointer: coarse) {
   .roster-item .roster-del, .hive-delete { opacity: 1; width: 40px; height: 42px; right: 0; }
+  .hive-open { opacity: 1; width: 40px; height: 42px; right: 40px; }
   .roster-item .roster-row { padding-right: 40px; }
-  .hive-wrap .hive summary { min-height: 42px; padding-block: 12px; }
+  .hive-wrap .hive summary { min-height: 42px; padding-block: 12px; padding-right: 84px; }
 }
 .roster-empty { font-size: 12.5px; line-height: 1.5; color: var(--ink-3); padding: 4px 8px 8px; text-wrap: pretty; }
 
@@ -1495,7 +1507,7 @@ sl-select sl-divider { --color: var(--line); margin: 4px 0; }
   <nav class="side-nav tabs" aria-label="Vistas">
     <button class="tab" data-view="roadmap" title="Roadmap (2)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4m0 0h11l-2 4 2 4H5"/></svg><span>Roadmap</span></button>
     <button class="tab" data-view="flujos" title="Flujos (3)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="5" rx="1.5"/><rect x="14" y="15" width="7" height="5" rx="1.5"/><path d="M6.5 9v3.5a2 2 0 0 0 2 2h5.5"/></svg><span>Flujos</span><span class="n" id="flow-n"></span></button>
-    <button class="tab" data-view="colmena" title="Colmena (4)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5v4.5m0 0-4.5 4m4.5-4 4.5 4"/></svg><span>Colmena</span><span class="n" id="swarm-n"></span></button>
+    <button class="tab" data-view="orquestacion" title="Orquestación (4)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5v4.5m0 0-4.5 4m4.5-4 4.5 4"/></svg><span>Orquestación</span><span class="n" id="swarm-n"></span></button>
   </nav>
   <div class="side-sec">
     <div class="side-head"><span id="plans-lbl">Planes</span>
@@ -1599,7 +1611,7 @@ sl-select sl-divider { --color: var(--line); margin: 4px 0; }
 <div class="guide-pop" id="guide-pop" role="dialog" aria-label="Ayuda">
   <h3>Atajos</h3>
   <dl class="keys">
-    <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>Plan abierto, Roadmap, Flujos, Colmena</dd>
+    <dt><kbd>1</kbd> <kbd>2</kbd> <kbd>3</kbd> <kbd>4</kbd></dt><dd>Plan abierto, Roadmap, Flujos, Orquestación</dd>
     <dt><kbd>N</kbd></dt><dd>Nueva tarjeta (o flujo)</dd>
     <dt><kbd>/</kbd></dt><dd>Buscar</dd>
     <dt><kbd>Shift</kbd> <kbd>F10</kbd></dt><dd>Menú de acciones (o clic derecho)</dd>
@@ -1710,10 +1722,10 @@ sl-select sl-divider { --color: var(--line); margin: 4px 0; }
 <dialog class="ask" id="remove-hive" aria-labelledby="remove-hive-title" aria-describedby="remove-hive-hint">
   <form method="dialog">
     <h2 id="remove-hive-title"></h2>
-    <p id="remove-hive-hint">Se borrarán el chat del cerebro y los registros de sus ejecutores. Las tarjetas se conservarán. Esta acción no se puede deshacer.</p>
+    <p id="remove-hive-hint">Se borrarán el chat del cerebro, la configuración y niveles propios del grupo, su tablero y los registros de sus ejecutores. Las tarjetas se conservarán. Esta acción no se puede deshacer.</p>
     <div class="ask-actions">
       <button class="btn" value="cancel" autofocus>Cancelar</button>
-      <button class="btn danger" value="delete">Eliminar colmena</button>
+      <button class="btn danger" value="delete">Eliminar grupo</button>
     </div>
   </form>
 </dialog>
@@ -1864,12 +1876,12 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const uid = () => Math.random().toString(36).slice(2, 9);
 const today = () => new Date().toISOString().slice(0, 10);
 const LS = "planner";
-const VIEWS = ["board", "roadmap", "flujos", "colmena"];
+const VIEWS = ["board", "roadmap", "flujos", "orquestacion"];
 const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const fmtTime = (iso) => { try { return TIME_FMT.format(new Date(iso)); } catch { return ""; } };
 
 let fsel = null, editing = false;
-let S = null, SW = null, swLoading = false, swError = "", swScanning = false, swQuoting = false, swPlan = "", swHive = "", swMax = 3, swTest = "", swAllowUnscoped = false, dbgFilter = "all";
+let S = null, SW = null, swLoading = false, swError = "", swScanning = false, swQuoting = false, swRanking = false, swPlan = "", swHive = "", swMax = 3, swTest = "", swAllowUnscoped = false, dbgFilter = "all";
 const fmtMs = (ms) => (ms >= 60000 ? (ms / 60000).toFixed(1) + "m" : ms >= 1000 ? (ms / 1000).toFixed(2) + "s" : Math.round(ms || 0) + "ms");
 let view = "board", sel = null, dsel = null, filter = new Set(), query = "", dragId = null, composing = null;
 
@@ -1919,15 +1931,17 @@ function listen() {
   es.onmessage = (e) => { if (e.data && e.data !== etag && !inflight && !dirty) refresh(true); };
   es.addEventListener("swarm", () => loadSwarm(false));
 }
-// Busca los CLIs instalados. Lo usan Colmena y el selector de CLI del chat
+// Busca los CLIs instalados. Lo usan Orquestación y el selector de CLI del chat
 async function scanClis(auto = false, result = null) {
   if (swScanning) return;
   $("#chat-scan-result").textContent = "";
   swScanning = true; cfgKey = ""; render(); renderDock();
   try {
-    const r = await fetch("/api/swarm/scan", { method: "POST" });
+    const q = swHive ? `?grupo=${encodeURIComponent(swHive)}` : "";
+    const r = await fetch("/api/swarm/scan" + q, { method: "POST" });
     if (!r.ok) throw new Error(await r.text());
     SW = await r.json();
+    if (SW?.hiveId) swHive = SW.hiveId;
     const n = (SW?.runners?.clis || []).length;
     if (result && !n) result.textContent = "No se detectó ninguna CLI instalada.";
     else if (!result && (!auto || n)) toast(n ? `${n} CLI${n === 1 ? "" : "s"} detectado${n === 1 ? "" : "s"}` : "No se encontró ningún CLI de agente instalado");
@@ -1937,28 +1951,124 @@ async function scanClis(auto = false, result = null) {
   }
   swScanning = false; cfgKey = ""; updateSwarmBadge(); render(); renderDock();
 }
-let autoScanTried = false;
-async function loadSwarm(showLoading = true) {
-  if (showLoading) { swLoading = true; swError = ""; if (view === "colmena") render(); }
+let autoScanTried = false, swConfigFor = "", swConfigTimer = null, knownHiveIds = null;
+function syncGroupConfigFrom(hive) {
+  if (!hive || swConfigFor === hive.id) return;
+  swConfigFor = hive.id;
+  swPlan = hive.config?.plan || "";
+  swMax = hive.config?.maxParallel || 3;
+  swTest = hive.config?.testCmd || "";
+}
+async function persistGroupConfig(hiveId = swHive) {
+  const hive = (CH.hives || []).find((h) => h.id === hiveId);
+  if (!hive) return;
   try {
-    const r = await fetch("/api/swarm", { cache: "no-store" });
-    if (!r.ok) throw new Error("El servidor no devolvió el estado de la colmena.");
+    const r = await fetch(`/api/chats/${encodeURIComponent(hive.brainId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ config: { plan: swPlan, maxParallel: swMax, testCmd: swTest } }),
+    });
+    if (r.ok) CH = (await r.json()).chats;
+  } catch {}
+}
+async function createOrquestGroup({ openView = false } = {}) {
+  const name = await ask({ title: "Nuevo grupo de orquestación", placeholder: "Nombre del grupo", ok: "Crear" });
+  if (!name) return null;
+  try {
+    const r = await fetch("/api/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, role: "brain" }) });
+    if (!r.ok) throw new Error(await r.text());
+    const d = await r.json();
+    CH = d.chats;
+    if (knownHiveIds) knownHiveIds.add(d.agent.hiveId);
+    swHive = d.agent.hiveId;
+    swConfigFor = "";
+    syncGroupConfigFrom(CH.hives.find((h) => h.id === swHive));
+    selectChat(d.agent);
+    await loadSwarm(false);
+    if (openView) setView("orquestacion");
+    $("#chat-input")?.focus();
+    return d.agent;
+  } catch (err) {
+    toast(err.message || "No se pudo crear el grupo");
+    return null;
+  }
+}
+async function selectOrquestGroup(hiveId, { openView = false, syncDock = true } = {}) {
+  if (!hiveId) return;
+  const hive = (CH.hives || []).find((h) => h.id === hiveId);
+  swHive = hiveId;
+  if (hive) {
+    swConfigFor = "";
+    syncGroupConfigFrom(hive);
+    if (syncDock) {
+      teamId = hive.brainId;
+      collapsedHives.delete(hive.id);
+      if (dockTab === "orquest") renderDock();
+    }
+  }
+  if (openView) setView("orquestacion");
+  await loadSwarm(false);
+}
+async function loadSwarm(showLoading = true) {
+  if (showLoading) { swLoading = true; swError = ""; if (view === "orquestacion") render(); }
+  try {
+    const q = swHive ? `?grupo=${encodeURIComponent(swHive)}` : "";
+    const r = await fetch("/api/swarm" + q, { cache: "no-store" });
+    if (!r.ok) throw new Error("El servidor no devolvió el estado de Orquestación.");
     SW = await r.json();
     swError = "";
+    if (SW?.hiveId) swHive = SW.hiveId;
     // Si en este proyecto nunca se buscaron los CLIs, se buscan una vez solos (el selector del chat los necesita)
     if (!SW?.runners?.scannedAt && !autoScanTried) { autoScanTried = true; setTimeout(() => scanClis(true), 0); }
   } catch (e) {
     swError = e.message || "Sin conexión con el servidor local.";
   }
   swLoading = false;
+  let handoffHive = null;
+  if (SW?.chats) {
+    CH = SW.chats;
+    const hives = CH.hives || [];
+    if (knownHiveIds === null) {
+      knownHiveIds = new Set(hives.map((h) => h.id));
+    } else {
+      const added = hives.find((h) => !knownHiveIds.has(h.id));
+      knownHiveIds = new Set(hives.map((h) => h.id));
+      if (added) handoffHive = added;
+    }
+    if (handoffHive) {
+      swHive = handoffHive.id;
+      swConfigFor = "";
+      syncGroupConfigFrom(handoffHive);
+      const brain = CH.agents.find((a) => a.id === handoffHive.brainId);
+      if (brain) {
+        chatClosed = false;
+        dockTab = "orquest";
+        teamId = brain.id;
+        collapsedHives.delete(handoffHive.id);
+        showGroup("team");
+      }
+      renderDock();
+      toast(`Grupo «${handoffHive.name}» listo en Orquestación`);
+      updateSwarmBadge();
+      if (view !== "orquestacion") { setView("orquestacion"); return; }
+      if (SW?.hiveId !== handoffHive.id) return loadSwarm(false);
+    } else {
+      const activeH = hives.find((h) => h.id === swHive) || hives[0];
+      if (activeH) {
+        if (!swHive) swHive = activeH.id;
+        syncGroupConfigFrom(activeH);
+        if (!teamId && dockTab === "orquest") teamId = activeH.brainId;
+      }
+      renderDock();
+    }
+  }
   updateSwarmBadge();
-  if (SW?.chats) { CH = SW.chats; renderDock(); }
-  if (view === "colmena") render();
+  if (view === "orquestacion") render();
 }
 function updateSwarmBadge() {
   const el = $("#swarm-n"); if (!el) return;
   const n = SW?.state?.running ? Object.keys(SW.state.workers || {}).length : 0;
-  const h = (SW?.holds || []).length;
+  const h = (CH?.hives || []).reduce((s, x) => s + (x.holdsCount || 0), 0) || (SW?.holds || []).length;
   el.textContent = n ? String(n) : h ? "!" : "";
 }
 /* Regla: «Por definir» solo con «Falta decidir: …»; al salir de ahí se quita esa línea */
@@ -2312,7 +2422,7 @@ function renderView() {
   document.querySelectorAll(".tabs .tab[data-view]").forEach((t) => (t.dataset.view === view ? t.setAttribute("aria-current", "page") : t.removeAttribute("aria-current")));
   // Título: en el tablero, el nombre del plan; Roadmap y Flujos son de todo el proyecto
   renderPlans();
-  $("#page-title").textContent = view === "board" ? plan(curPlan()).name : { roadmap: "Roadmap", flujos: "Flujos", colmena: "Colmena" }[view];
+  $("#page-title").textContent = view === "board" ? plan(curPlan()).name : { roadmap: "Roadmap", flujos: "Flujos", orquestacion: "Orquestación" }[view];
   renderPlanSum();
   $("#flow-n").textContent = S.flows.length || "";
   updateSwarmBadge();
@@ -2320,7 +2430,7 @@ function renderView() {
   m.classList.toggle("full", view === "flujos");
   document.body.dataset.view = view; document.body.classList.toggle("flow-full", view === "flujos" && flowFull);
   if (view === "flujos") { m.innerHTML = flowsHTML(); m.querySelectorAll(".flow-desc").forEach(fit); drawFlow(); return; }
-  if (view === "colmena") { m.innerHTML = swarmHTML(); return; }
+  if (view === "orquestacion") { m.innerHTML = swarmHTML(); return; }
   const scroll = [...m.querySelectorAll(".cards")].map((el) => el.scrollTop), mainScroll = m.scrollTop;
   {
     const lanes = view === "board" ? S.columns : [...S.phases, { id: "", name: "Sin fase" }];
@@ -2347,7 +2457,7 @@ function setView(v) {
   view = v; composing = null; closePanel(true);
   try { localStorage.setItem(LS + "-view", v); } catch {}
   history.replaceState(null, "", "#" + v);
-  if (v === "colmena" && !SW && !swLoading) loadSwarm(true);
+  if (v === "orquestacion") loadSwarm(!SW);
   render();
 }
 
@@ -2625,7 +2735,7 @@ new ResizeObserver(([e]) => {
   if ((main.dataset.w || "") !== v) v ? (main.dataset.w = v) : delete main.dataset.w;
 }).observe(main);
 main.addEventListener("click", (e) => {
-  if (e.target.closest("a") || view === "flujos" || view === "colmena") return;
+  if (e.target.closest("a") || view === "flujos" || view === "orquestacion") return;
   const di = e.target.closest(".dec"); if (di) { openDec(di.dataset.id); return; }
   const add = e.target.closest(".add"); if (add) { composing = add.dataset.key + ":" + add.dataset.id; render(); return; }
   const del = e.target.closest(".lane-del"); if (del) { delLane(del.dataset.kind, del.dataset.id); return; }
@@ -2800,7 +2910,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && flowFull && view === "flujos" && !typing) { flowFull = false; autoFit = true; render(); return; }
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") { e.preventDefault(); $("#q").focus(); }
-  if (e.key === "n" || e.key === "N") { if (view === "colmena") return; e.preventDefault(); newItem(); }
+  if (e.key === "n" || e.key === "N") { if (view === "orquestacion") return; e.preventDefault(); newItem(); }
   if (["1", "2", "3", "4"].includes(e.key)) setView(VIEWS[+e.key - 1]);
 });
 
@@ -3185,7 +3295,9 @@ function backgroundMenu() {
   if (view === "roadmap") return [
     { label: "Añadir decisión", icon: MI.plus, act: () => { composing = "dec:"; render(); } },
     { label: "Nueva fase", icon: MI.flag, act: () => $("#add-lane").click() }];
-  if (view === "colmena") return [
+  if (view === "orquestacion") return [
+    { label: "Nuevo grupo", icon: MI.plus, act: () => createOrquestGroup({ openView: true }) },
+    { label: "Ordenar por ranking", icon: MI.fit, act: () => $("#sw-rank")?.click() },
     { label: "Escanear CLIs", icon: MI.fit, act: () => $("#sw-scan")?.click() }];
   return [{ label: "Nuevo flujo", icon: MI.plus, act: addFlow }];
 }
@@ -3234,7 +3346,7 @@ document.addEventListener("keydown", (e) => {
   e.preventDefault(); const r = t.getBoundingClientRect(); openMenu(items, r.left + 12, r.bottom - 6, t);
 });
 
-/* ---------- Vista Colmena (runners, workers, tablero) ---------- */
+/* ---------- Vista Orquestación (grupos independientes, runners, ejecución y tablero) ---------- */
 function modelTierOf(tiers, spec) {
   for (const t of ["alto", "medio", "bajo"]) if ((tiers[t] || []).includes(spec)) return t;
   return "";
@@ -3250,25 +3362,36 @@ function swarmHTML() {
   const r = SW?.runners || { clis: [], tiers: { alto: [], medio: [], bajo: [] }, state: {}, classified: false };
   const st = SW?.state || { running: false, workers: {}, stats: {} };
   const holds = SW?.holds || [];
+  const hives = CH.hives || [];
+  if (!hives.some(h => h.id === swHive)) swHive = hives[0]?.id || "";
+  const curHive = hives.find(h => h.id === swHive) || null;
+  if (curHive) syncGroupConfigFrom(curHive);
+  const groupRunning = Boolean(st.running && (!curHive || st.hiveId === curHive.id));
+  const otherRunningHive = st.running && curHive && st.hiveId && st.hiveId !== curHive.id
+    ? hives.find(h => h.id === st.hiveId)
+    : null;
+
   // Buscar y el filtro de áreas también valen aquí: filtran agentes, tablero y registro por texto o por el área de su tarjeta
   const swMatch = (text, cardId) => (!query || String(text || "").toLowerCase().includes(query))
     && (!filter.size || (cardId && card(cardId) ? matchArea(card(cardId).area) : false));
   const filtering = !!query || filter.size > 0;
   const allBoard = (SW?.board || []).slice().reverse();
   const board = allBoard.filter((e) => swMatch([e.kind, e.msg, e.card, e.runner, e.agent].join(" "), e.card));
-  const allWorkers = Object.values(st.workers || {});
+  const allWorkers = groupRunning ? Object.values(st.workers || {}) : [];
   const workerList = allWorkers.filter((w) => swMatch([w.cardId, w.title, w.runner, w.stage, w.branch].join(" "), w.cardId));
   const readyCount = S.cards.filter((c) => c.col === "listo" && (!swPlan || c.plan === swPlan)).length;
   const totalModels = (r.clis || []).reduce((n, c) => n + (c.models || []).length, 0);
 
-  const hives = CH.hives || [];
-  if (!hives.some(h => h.id === swHive)) swHive = hives[0]?.id || "";
   const bar = `<div class="swarm-bar">
-    ${hives.length ? `<div class="field" style="grid-column:1/-1">
-      <label for="sw-hive">Colmena</label>
-      <sl-select id="sw-hive" size="small" hoist value="${esc(st.running ? st.hiveId || "" : swHive)}" ${st.running ? "disabled" : ""} aria-label="Colmena">
-        ${hives.map(h => `<sl-option value="${esc(h.id)}">${esc(h.name)}</sl-option>`).join("")}
-      </sl-select></div>` : ""}
+    <div class="field" style="grid-column:1/-1">
+      <label for="sw-hive">Grupo de orquestación</label>
+      <div class="hive-bar-row">
+        ${hives.length ? `<sl-select id="sw-hive" size="small" hoist value="${esc(swHive)}" aria-label="Grupo de orquestación">
+          ${hives.map(h => `<sl-option value="${esc(h.id)}">${esc(h.name)}${h.running ? " · En curso" : ""}</sl-option>`).join("")}
+        </sl-select>` : `<span class="swarm-sub">Sin grupos creados todavía (puedes crear uno independiente o ejecutar para crear el primero).</span>`}
+        <button class="btn sm" id="sw-new-group" type="button">${I.plus}Nuevo grupo</button>
+      </div>
+    </div>
     <div class="field">
       <label for="sw-plan">Plan</label>
       <sl-select id="sw-plan" size="small" hoist value="${swPlan || "__empty"}" aria-label="Plan"><sl-option value="__empty">Todos los planes</sl-option>${S.plans.map((p) => `<sl-option value="${esc(p.id)}">${esc(p.name)}</sl-option>`).join("")}</sl-select>
@@ -3282,9 +3405,9 @@ function swarmHTML() {
       <input class="inp" id="sw-test" value="${esc(swTest)}" placeholder="npm test" autocomplete="off" spellcheck="false">
     </div>
     <div class="swarm-actions">
-      ${st.running
-        ? `<button class="btn danger" id="sw-stop" type="button">Detener colmena</button>`
-        : `<button class="btn primary" id="sw-start" type="button" ${!r.classified || !readyCount ? "disabled" : ""} title="${!r.classified ? "Clasifica al menos un modelo primero" : !readyCount ? "No hay tarjetas en Listo para construir" : "Iniciar ejecución en paralelo"}">Ejecutar (${readyCount})</button>`}
+      ${groupRunning
+        ? `<button class="btn danger" id="sw-stop" type="button">Detener ejecución</button>`
+        : `<button class="btn primary" id="sw-start" type="button" ${!r.classified || !readyCount || !!otherRunningHive ? "disabled" : ""} title="${otherRunningHive ? `El grupo «${esc(otherRunningHive.name)}» está en ejecución` : !r.classified ? "Clasifica al menos un modelo en este grupo primero" : !readyCount ? "No hay tarjetas en Listo para construir" : "Iniciar ejecución en paralelo"}">Ejecutar (${readyCount})</button>`}
     </div>
   </div>`;
 
@@ -3296,19 +3419,26 @@ function swarmHTML() {
 
   const minQ = r.minQuotaPct ?? 15;
   const qMap = SW?.quotaBySpec || {};
+  const rkMap = r.rankings || {};
+  const rankMetaHTML = r.rankingLeader && r.rankingCutoffs
+    ? `<p class="rank-meta">Prioridad según <a href="${esc(r.rankingSource || "https://artificialanalysis.ai/leaderboards/models")}" target="_blank" rel="noopener">Artificial Analysis</a> · líder <span translate="no">${esc(r.rankingLeader.name)}</span> (${r.rankingLeader.score}) · Alto ≥${r.rankingCutoffs.altoMin} · Medio ≥${r.rankingCutoffs.medioMin}</p>`
+    : "";
   const tiersHTML = ["alto", "medio", "bajo"].map((t) => {
     const specs = r.tiers?.[t] || [];
     const lbl = t === "alto" ? "Alto" : t === "medio" ? "Medio" : "Bajo";
-    const rows = specs.map((spec) => {
+    const rows = specs.map((spec, idx) => {
       const info = r.state?.[spec] || {};
       const q = qMap[spec];
+      const rk = rkMap[spec];
       const lowQ = q && !q.payAsYouGo && q.remainingPct < minQ;
       const cd = info.status === "cooldown" && info.cooldownUntil && Date.parse(info.cooldownUntil) > Date.now();
       const statusText = cd ? `Sin cuota hasta ${fmtTime(info.cooldownUntil)}`
         : lowQ ? `Cuota baja (${q.remainingPct}% < ${minQ}%)`
         : `Listo${q ? " · " + q.remainingPct + "%" : ""}${info.runs ? " · " + info.runs + " usos" : ""}`;
       return `<div class="runner-row">
+        <span class="runner-pos">#${idx + 1}</span>
         <span class="runner-spec" translate="no">${esc(spec)}</span>
+        ${rk ? `<span class="runner-score" title="${esc(rk.matched)} (Intelligence Index)">${rk.score}</span>` : ""}
         <span class="runner-st ${cd || lowQ ? "is-cd" : "is-ok"}">${esc(statusText)}</span>
         ${cd ? `<button class="btn sm" type="button" data-ready="${esc(spec)}">Reactivar</button>` : ""}
         <button class="btn ghost icon sm" type="button" data-rm-tier="${esc(t)}" data-spec="${esc(spec)}" title="Quitar de ${t}" aria-label="Quitar ${esc(spec)} de ${t}">${I.x}</button>
@@ -3342,11 +3472,12 @@ function swarmHTML() {
     : r.scannedAt ? `<p class="swarm-empty">No se detectaron CLIs.</p>` : "";
 
   const activeIds = new Set(workerList.map((w) => w.cardId));
-  const recentLogs = (SW?.logs || []).filter((l) => l.hiveId !== (st.hiveId || "") || !activeIds.has(l.cardId)).slice(0, 8);
-  const workersSec = !st.running && !holds.length && !recentLogs.length && !st.stats?.completed ? "" : `<section class="swarm-sec" aria-label="Ejecución actual">
+  const recentLogs = (SW?.logs || []).filter((l) => !activeIds.has(l.cardId)).slice(0, 8);
+  const groupStats = groupRunning || (st.hiveId && curHive && st.hiveId === curHive.id) ? st.stats : null;
+  const workersSec = !groupRunning && !holds.length && !recentLogs.length && !groupStats?.completed ? "" : `<section class="swarm-sec" aria-label="Ejecución actual">
     <div class="swarm-head">
       <h2>Ejecución</h2>
-      <span class="swarm-sub"><span class="run-state" data-on="${st.running ? "true" : "false"}"><i aria-hidden="true"></i>${st.running ? "Activa" : "Detenida"}</span>${st.running ? ` en ${esc(st.baseBranch || "main")} · ${allWorkers.length} trabajando` : ""}${st.stats?.completed ? ` · ${st.stats.completed} hechas` : ""}</span>
+      <span class="swarm-sub"><span class="run-state" data-on="${groupRunning ? "true" : "false"}"><i aria-hidden="true"></i>${groupRunning ? "Activa" : "Detenida"}</span>${groupRunning ? ` en ${esc(st.baseBranch || "main")} · ${allWorkers.length} trabajando` : ""}${groupStats?.completed ? ` · ${groupStats.completed} hechas` : ""}</span>
     </div>
     ${holdsHTML}
     ${workerList.length
@@ -3354,7 +3485,7 @@ function swarmHTML() {
           <div class="worker-top">
             <button class="ref" type="button" data-open-card="${esc(w.cardId)}">#${esc(w.cardId)}</button>
             <span>${esc(w.title || w.cardId)}</span>
-            <button class="btn sm term-btn" type="button" data-hive="${esc(st.hiveId || "")}" data-term="${esc(w.cardId)}" aria-label="Abrir terminal de #${esc(w.cardId)}">${I.term}Terminal</button>
+            <button class="btn sm term-btn" type="button" data-hive="${esc(curHive?.id || st.hiveId || "")}" data-term="${esc(w.cardId)}" aria-label="Abrir terminal de #${esc(w.cardId)}">${I.term}Terminal</button>
           </div>
           <div class="worker-meta">
             <span translate="no">${esc(w.runner)}</span>
@@ -3367,19 +3498,21 @@ function swarmHTML() {
       : allWorkers.length ? `<p class="swarm-empty">Sin coincidencias</p>`
       : ""}
     ${recentLogs.length
-      ? `<div class="recent-terms"><span>Terminales recientes</span>${recentLogs.map((l) => `<button class="btn sm" type="button" data-hive="${esc(l.hiveId)}" data-term="${esc(l.cardId)}">${I.term}${esc(hives.find(h => h.id === l.hiveId)?.name || "")} #${esc(l.cardId)}</button>`).join("")}</div>`
+      ? `<div class="recent-terms"><span>Terminales recientes</span>${recentLogs.map((l) => `<button class="btn sm" type="button" data-hive="${esc(l.hiveId)}" data-term="${esc(l.cardId)}">${I.term}#${esc(l.cardId)}</button>`).join("")}</div>`
       : ""}
   </section>`;
 
   const runnersSec = `<section class="swarm-sec" aria-label="CLIs y niveles">
     <div class="swarm-head">
-      <h2>CLIs y niveles</h2>
-      <span class="swarm-sub">${r.scannedAt ? "Escaneado " + fmtTime(r.scannedAt) : "Sin escanear"}${r.quotaCheckedAt ? " · cuotas " + fmtTime(r.quotaCheckedAt) : ""}</span>
+      <h2>CLIs y niveles${curHive ? ` · ${esc(curHive.name)}` : ""}</h2>
+      <span class="swarm-sub">${r.scannedAt ? "Escaneado " + fmtTime(r.scannedAt) : "Sin escanear"}${r.quotaCheckedAt ? " · cuotas " + fmtTime(r.quotaCheckedAt) : ""}${r.rankedAt ? " · ranking " + fmtTime(r.rankedAt) : ""}</span>
       <div class="swarm-tools">
+        <button class="btn sm" id="sw-rank" type="button" ${swRanking ? "disabled" : ""} title="Clasifica y ordena los modelos de este grupo con el Intelligence Index de Artificial Analysis">${swRanking ? "Ordenando…" : "Ordenar por ranking"}</button>
         <button class="btn sm" id="sw-quota" type="button" ${swQuoting ? "disabled" : ""}>${swQuoting ? "Revisando cuotas…" : "Revisar cuotas"}</button>
         <button class="btn sm" id="sw-scan" type="button" ${swScanning ? "disabled" : ""}>${swScanning ? "Escaneando…" : "Escanear CLIs"}</button>
       </div>
     </div>
+    ${rankMetaHTML}
     ${r.classified ? tiersHTML : ""}
     ${rawClisHTML}
   </section>`;
@@ -3427,7 +3560,7 @@ function swarmHTML() {
         <sl-option value="all">Todos</sl-option>
         <sl-option value="err">Solo errores</sl-option>
         <sl-option value="cli">CLI</sl-option>
-        <sl-option value="swarm">Colmena</sl-option>
+        <sl-option value="swarm">Orquestación</sl-option>
         <sl-option value="scan">Escaneo</sl-option>
         <sl-option value="http">HTTP</sl-option>
       </sl-select>
@@ -3447,14 +3580,32 @@ function swarmHTML() {
 }
 
 main.addEventListener("click", async (e) => {
-  if (view !== "colmena") return;
+  if (view !== "orquestacion") return;
   if (e.target.closest("#sw-retry")) return loadSwarm(true);
+  if (e.target.closest("#sw-new-group")) return createOrquestGroup({ openView: true });
   const tm = e.target.closest("[data-term]"); if (tm) return openTerminal(tm.dataset.term, tm.dataset.hive);
   const oc = e.target.closest("[data-open-card]"); if (oc) return openCard(oc.dataset.openCard);
+  if (e.target.closest("#sw-rank")) {
+    swRanking = true; render();
+    try {
+      const r = await fetch("/api/swarm/rank", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ hiveId: swHive }),
+      });
+      if (!r.ok) throw new Error(await r.text());
+      const res = await r.json();
+      SW = res;
+      if (SW?.chats) { CH = SW.chats; renderDock(); }
+      const n = res.rankResult?.matched ?? 0;
+      toast(n ? `${n} modelos ordenados por ranking` : "No hubo coincidencias en el ranking");
+    } catch (err) { toast(err.message || "Error al consultar el ranking"); }
+    swRanking = false; render(); return;
+  }
   if (e.target.closest("#sw-quota")) {
     swQuoting = true; render();
     try {
-      const r = await fetch("/api/swarm/quota", { method: "POST" });
+      const q = swHive ? `?grupo=${encodeURIComponent(swHive)}` : "";
+      const r = await fetch("/api/swarm/quota" + q, { method: "POST" });
       if (!r.ok) throw new Error(await r.text());
       SW = await r.json(); toast("Cuotas actualizadas");
     } catch (err) { toast(err.message || "Error al revisar cuotas"); }
@@ -3468,21 +3619,24 @@ main.addEventListener("click", async (e) => {
         body: JSON.stringify({ hiveId: $("#sw-hive")?.value || swHive, plan: swPlan, maxParallel: swMax, testCmd: swTest.trim(), allowUnscoped: swAllowUnscoped }),
       });
       if (!r.ok) throw new Error(await r.text());
-      toast("Colmena iniciada"); setTimeout(() => loadSwarm(false), 350);
-    } catch (err) { toast(err.message || "No se pudo iniciar la colmena"); }
+      const d = await r.json();
+      if (d.hiveId) swHive = d.hiveId;
+      toast("Orquestación iniciada"); setTimeout(() => loadSwarm(false), 350);
+    } catch (err) { toast(err.message || "No se pudo iniciar la orquestación"); }
     return;
   }
   if (e.target.closest("#sw-stop")) {
     try {
-      await fetch("/api/swarm/stop", { method: "POST" });
-      toast("Deteniendo colmena…"); setTimeout(() => loadSwarm(false), 400);
-    } catch { toast("No se pudo detener la colmena"); }
+      const q = swHive ? `?grupo=${encodeURIComponent(swHive)}` : "";
+      await fetch("/api/swarm/stop" + q, { method: "POST" });
+      toast("Deteniendo ejecución…"); setTimeout(() => loadSwarm(false), 400);
+    } catch { toast("No se pudo detener la ejecución"); }
     return;
   }
   const rd = e.target.closest("[data-ready]");
   if (rd) {
     try {
-      const r = await fetch("/api/swarm/ready", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ spec: rd.dataset.ready }) });
+      const r = await fetch("/api/swarm/ready", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ spec: rd.dataset.ready, hiveId: swHive }) });
       if (r.ok) { SW = await r.json(); toast("Modelo reactivado"); render(); }
     } catch {}
     return;
@@ -3490,14 +3644,15 @@ main.addEventListener("click", async (e) => {
   const uh = e.target.closest("[data-unhold]");
   if (uh) {
     try {
-      const r = await fetch("/api/swarm/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind: "unhold", card: uh.dataset.unhold, msg: "Pausa levantada desde la página" }) });
-      if (r.ok) { SW = await r.json(); updateSwarmBadge(); toast("Pausa levantada"); render(); }
+      const r = await fetch("/api/swarm/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hiveId: swHive, kind: "unhold", card: uh.dataset.unhold, msg: "Pausa levantada desde la página" }) });
+      if (r.ok) { SW = await r.json(); if (SW?.chats) { CH = SW.chats; renderDock(); } updateSwarmBadge(); toast("Pausa levantada"); render(); }
     } catch {}
     return;
   }
   if (e.target.closest("#dbg-clear")) {
     try {
-      const r = await fetch("/api/debug", { method: "DELETE" });
+      const q = swHive ? `?grupo=${encodeURIComponent(swHive)}` : "";
+      const r = await fetch("/api/debug" + q, { method: "DELETE" });
       if (r.ok) { await loadSwarm(false); toast("Registro borrado"); }
     } catch {}
     return;
@@ -3507,35 +3662,49 @@ main.addEventListener("click", async (e) => {
     const t = rm.dataset.rmTier, spec = rm.dataset.spec;
     const tiers = structuredClone(SW.runners.tiers);
     tiers[t] = (tiers[t] || []).filter((x) => x !== spec);
-    const r = await fetch("/api/swarm/tiers", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tiers) });
-    if (r.ok) { SW = await r.json(); render(); }
+    const r = await fetch("/api/swarm/tiers", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hiveId: swHive, tiers }) });
+    if (r.ok) { SW = await r.json(); if (SW?.chats) { CH = SW.chats; renderDock(); } render(); }
   }
 });
 main.addEventListener("sl-change", async (e) => {
-  if (view !== "colmena") return;
-  if (e.target.id === "sw-hive") { swHive = e.target.value; return; }
-  if (e.target.id === "sw-plan") { swPlan = slVal(e.target); render(); return; }
-  if (e.target.id === "sw-max") { swMax = +slVal(e.target) || 3; return; }
+  if (view !== "orquestacion") return;
+  if (e.target.id === "sw-hive") { await selectOrquestGroup(e.target.value, { openView: false, syncDock: true }); return; }
+  if (e.target.id === "sw-plan") { swPlan = slVal(e.target); persistGroupConfig(); render(); return; }
+  if (e.target.id === "sw-max") { swMax = +slVal(e.target) || 3; persistGroupConfig(); return; }
   if (e.target.id === "dbg-filter") { dbgFilter = slVal(e.target); render(); return; }
   if (e.target.dataset.assignSpec && SW?.runners?.tiers) {
     const spec = e.target.dataset.assignSpec, dest = slVal(e.target);
     const tiers = structuredClone(SW.runners.tiers);
     for (const t of ["alto", "medio", "bajo"]) tiers[t] = (tiers[t] || []).filter((x) => x !== spec);
-    if (dest) tiers[dest].push(spec);
-    const r = await fetch("/api/swarm/tiers", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(tiers) });
-    if (r.ok) { SW = await r.json(); render(); toast(dest ? `${spec} → ${dest}` : `${spec} quitado`); }
+    if (dest) {
+      const rk = SW.runners.rankings || {};
+      const sc = rk[spec]?.score;
+      if (typeof sc === "number") {
+        const idx = tiers[dest].findIndex((x) => (rk[x]?.score ?? -1) < sc);
+        if (idx >= 0) tiers[dest].splice(idx, 0, spec);
+        else tiers[dest].push(spec);
+      } else {
+        tiers[dest].push(spec);
+      }
+    }
+    const r = await fetch("/api/swarm/tiers", { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hiveId: swHive, tiers }) });
+    if (r.ok) { SW = await r.json(); if (SW?.chats) { CH = SW.chats; renderDock(); } render(); toast(dest ? `${spec} → ${dest}` : `${spec} quitado`); }
   }
 });
 main.addEventListener("input", (e) => {
-  if (view === "colmena" && e.target.id === "sw-test") swTest = e.target.value;
+  if (view === "orquestacion" && e.target.id === "sw-test") {
+    swTest = e.target.value;
+    clearTimeout(swConfigTimer);
+    swConfigTimer = setTimeout(() => persistGroupConfig(), 450);
+  }
 });
 main.addEventListener("submit", async (e) => {
   if (e.target.id !== "sw-post-form") return;
   e.preventDefault();
   const kind = slVal($("#sw-post-kind")), msg = $("#sw-post-msg").value.trim();
   if (!msg) return;
-  const r = await fetch("/api/swarm/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ kind, msg }) });
-  if (r.ok) { SW = await r.json(); updateSwarmBadge(); render(); toast("Publicado en el tablero"); }
+  const r = await fetch("/api/swarm/post", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ hiveId: swHive, kind, msg }) });
+  if (r.ok) { SW = await r.json(); if (SW?.chats) { CH = SW.chats; renderDock(); } updateSwarmBadge(); render(); toast("Publicado en el tablero"); }
 });
 
 /* ---------- Modal de terminal en vivo por agente ---------- */
@@ -3640,7 +3809,16 @@ function selectChat(a) {
   chatClosed = false;
   dockTab = a.role === "consult" ? "consult" : "orquest";
   if (dockTab === "consult") selConsultId = a.id;
-  else { teamId = a.id; collapsedHives.delete(a.hiveId); }
+  else {
+    teamId = a.id;
+    collapsedHives.delete(a.hiveId);
+    if (a.hiveId && a.hiveId !== swHive) {
+      swHive = a.hiveId;
+      swConfigFor = "";
+      syncGroupConfigFrom((CH.hives || []).find((h) => h.id === a.hiveId));
+      loadSwarm(false);
+    }
+  }
   showGroup(dockTab === "consult" ? "general" : "team");
   if (narrowDock()) { railOff = true; dockMin = false; applyDockLayout(); }
   renderDock();
@@ -3899,7 +4077,7 @@ function agentTs(x) { return x?.updatedAt || x?.ts || x?.createdAt || Date.now()
 function chatActivity(cur) {
   if (!cur) return "";
   if (cur.status !== "running")
-    return CH.hives?.some(h => h.brainId === cur.id && h.running) ? "Colmena en ejecución" : "";
+    return CH.hives?.some(h => h.brainId === cur.id && h.running) ? "Orquestación en ejecución" : "";
   const last = cur.messages.at(-1);
   if (!last?.streaming) return "Trabajando…";
   const tool = last.tools?.find(t => t.ok == null);
@@ -3913,7 +4091,7 @@ function renderChatHead(cur) {
   if (key === dockBarKey) return;
   dockBarKey = key;
   const title = cur?.role === "brain" ? cur.name + " · Cerebro" : cur?.name;
-  const newLabel = dockTab === "orquest" ? "Nueva colmena" : "Nuevo chat";
+  const newLabel = dockTab === "orquest" ? "Nuevo grupo" : "Nuevo chat";
   $("#chat-new").label = newLabel;
   $("#chat-new").parentElement.content = newLabel;
   $("#dock-rail [data-new-agent] span").textContent = newLabel;
@@ -3927,16 +4105,16 @@ function renderChatHead(cur) {
   const items = [];
   if (cur) {
     if (cur.role === "brain") {
-      items.push('<sl-menu-item value="configure">Configurar ejecución</sl-menu-item>');
-      if (CH.hives.some(h => h.brainId === cur.id && h.running)) items.push('<sl-menu-item value="stop-swarm">Detener colmena</sl-menu-item>');
+      items.push('<sl-menu-item value="configure">Abrir en Orquestación</sl-menu-item>');
+      if (CH.hives.some(h => h.brainId === cur.id && h.running)) items.push('<sl-menu-item value="stop-swarm">Detener ejecución</sl-menu-item>');
       else items.push('<sl-menu-item value="consult">Mover a General</sl-menu-item>');
-    } else items.push('<sl-menu-item value="brain">Convertir en colmena</sl-menu-item>');
+    } else items.push('<sl-menu-item value="brain">Mover a Orquestación</sl-menu-item>');
   }
   const busy = cur?.status === "running" || CH.hives?.some(h => h.brainId === cur?.id && h.running);
   if (cur?.role === "brain") items.push(`<sl-menu-item value="clear" ${busy || !cur.messages.length ? "disabled" : ""}>Borrar chat del cerebro</sl-menu-item>`);
   items.push(`<sl-menu-item value="rescan" ${swScanning ? "disabled" : ""}>${swScanning ? "Escaneando…" : "Reescanear CLIs"}</sl-menu-item>`);
   $("#dock-menu").innerHTML = cur
-    ? items.join("") + `<sl-divider></sl-divider><sl-menu-item value="delete" class="menu-danger" ${busy ? "disabled" : ""}>${cur.role === "brain" ? "Eliminar colmena" : "Eliminar conversación"}</sl-menu-item>`
+    ? items.join("") + `<sl-divider></sl-divider><sl-menu-item value="delete" class="menu-danger" ${busy ? "disabled" : ""}>${cur.role === "brain" ? "Eliminar grupo" : "Eliminar conversación"}</sl-menu-item>`
     : items.join("");
 }
 
@@ -4000,8 +4178,15 @@ function renderDockNow() {
         <small>${live ? esc(w.runner || "En curso") : "Terminal reciente"}</small></span></button>
         ${remove("executor", "Eliminar registro de #" + w.cardId + " de " + h.name, live, w.cardId)}</div>`;
     }).join("");
+    const summaryBits = [
+      h.running ? `${h.executors.length} ejecutando` : "Detenido",
+      h.holdsCount ? `${h.holdsCount} pausa${h.holdsCount > 1 ? "s" : ""}` : "",
+      h.config?.maxParallel ? `${h.config.maxParallel} en paralelo` : "",
+      h.tiersCount ? `${h.tiersCount} modelos` : "",
+    ].filter(Boolean).join(" · ");
+    const panelActive = view === "orquestacion" && swHive === h.id;
     return `<div class="hive-wrap"><details class="hive" data-hive-id="${esc(h.id)}" ${q || !collapsedHives.has(h.id) ? "open" : ""}>
-      <summary><sl-icon library="app" name="chevdown" aria-hidden="true"></sl-icon>${esc(h.name)}</summary>
+      <summary title="${esc(summaryBits)}"><sl-icon library="app" name="chevdown" aria-hidden="true"></sl-icon>${esc(h.name)}</summary>
       <div class="hive-children">
       <div class="roster-item"><button class="roster-row team" type="button" data-pick-agent="${esc(brain.id)}" data-st="${busy ? "running" : esc(brain.status)}" aria-current="${cur?.id === brain.id}" aria-label="Cerebro de ${esc(h.name)}">
         <span class="dot"></span><span class="nm"><span>Cerebro</span><small>${esc(brain.cli ? brain.cli + " · " + brain.model : "Sin modelo")}</small></span>
@@ -4009,7 +4194,7 @@ function renderDockNow() {
       ${brain.messages.length ? remove("brain", "Borrar chat del cerebro de " + h.name, busy) : ""}</div>
       ${terminals ? group("Ejecutores", terminals) : ""}
       </div>
-    </details>${remove("hive", "Eliminar colmena " + h.name, busy)}</div>`;
+    </details><button type="button" class="hive-open" data-open-hive="${esc(h.id)}" aria-current="${panelActive}" title="${esc("Abrir en Orquestación · " + summaryBits)}" aria-label="${esc("Abrir en Orquestación: " + h.name)}"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5v4.5m0 0-4.5 4m4.5-4 4.5 4"/></svg></button>${remove("hive", "Eliminar grupo " + h.name, busy)}</div>`;
   };
   $("#rail-search").hidden = !q && !(general ? consults : hives).length;
   const noMatches = q ? empty("Sin resultados") : "";
@@ -4027,7 +4212,7 @@ function renderDockNow() {
   }
   if (!general && !cur) {
     comp.hidden = true; $("#chat-setup").hidden = true;
-    msgs.innerHTML = '<div class="dock-empty"><button class="btn sm" type="button" data-new-agent>Nueva colmena</button></div>';
+    msgs.innerHTML = '<div class="dock-empty"><button class="btn sm" type="button" data-new-agent>Nuevo grupo</button></div>';
     closeChatStream();
     return;
   }
@@ -4066,7 +4251,7 @@ function renderDockNow() {
   queueMicrotask(() => motionMsgs(cur.id));
   msgs.innerHTML = cur.messages.length ? cur.messages.map(messageHTML).join("")
     : dockTab === "orquest" ? `<div class="dock-empty">
-      <button class="btn sm" type="button" data-configure-hive>Configurar ejecución</button></div>`
+      <button class="btn sm" type="button" data-configure-hive>Abrir en Orquestación</button></div>`
     : "";
   if (label) {
     const activity = document.createElement("div");
@@ -4220,6 +4405,16 @@ async function sendChatMessage() {
     if (!r.ok) { inp.value = text; pendingFiles = files; renderPendingFiles(); throw new Error(await r.text()); }
     const d = await r.json();
     if (d.chats) CH = d.chats;
+    if (d.createdId) {
+      const created = CH.agents.find((a) => a.id === d.createdId);
+      if (created?.hiveId) {
+        if (knownHiveIds) knownHiveIds.add(created.hiveId);
+        await selectOrquestGroup(created.hiveId, { openView: true, syncDock: true });
+        selectChat(created);
+        toast(`Grupo «${created.name}» listo en Orquestación`);
+        return;
+      }
+    }
     renderDock();
     if (text) autoName(cur, text);
   } catch (err) { toast(err.message || "No se pudo enviar el mensaje"); }
@@ -4286,6 +4481,11 @@ $("#dock").addEventListener("click", async (e) => {
     return;
   }
   if (e.target.closest("[data-configure-hive]")) return configureHive(activeAgent());
+  const openHiveBtn = e.target.closest("[data-open-hive]");
+  if (openHiveBtn) {
+    await selectOrquestGroup(openHiveBtn.dataset.openHive, { openView: true, syncDock: true });
+    return;
+  }
   const groupButton = e.target.closest("[data-chat-group]");
   if (groupButton) { chatClosed = false; showGroup(groupButton.dataset.chatGroup); renderDock(); return; }
   if (e.target.closest("#chat-close")) { showGroup("general"); chatClosed = true; dockTab = "consult"; renderDock(); $("#chat-input").focus(); return; }
@@ -4295,15 +4495,13 @@ $("#dock").addEventListener("click", async (e) => {
     return removeChatItem(CH.agents.find(a => a.id === (brain || closeChat)), item, cardId);
   }
   if (e.target.closest("#chat-new, [data-new-agent]")) {
-    const role = dockTab === "orquest" ? "brain" : undefined;
-    const name = role ? await ask({ title: "Nueva colmena", placeholder: "Nombre de la colmena", ok: "Crear" }) : "";
-    if (role && !name) return;
+    if (dockTab === "orquest") return createOrquestGroup({ openView: view === "orquestacion" });
     try {
-      const r = await fetch("/api/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, role }) });
+      const r = await fetch("/api/chats", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({}) });
       if (!r.ok) throw new Error(await r.text());
       const d = await r.json();
       CH = d.chats; selectChat(d.agent); $("#chat-input").focus();
-    } catch (err) { toast(err.message || "No se pudo crear el agente"); }
+    } catch (err) { toast(err.message || "No se pudo crear el chat"); }
     return;
   }
   const pick = e.target.closest("[data-pick-agent]");
@@ -4331,15 +4529,15 @@ $("#dock-roster").addEventListener("toggle", e => {
   if (e.target.open) collapsedHives.delete(id); else collapsedHives.add(id);
 }, true);
 function configureHive(agent) {
-  swHive = agent.hiveId;
-  if (view === "colmena") render(); else setView("colmena");
+  if (!agent?.hiveId) return;
+  selectOrquestGroup(agent.hiveId, { openView: true, syncDock: true });
   requestAnimationFrame(() => $("#sw-hive")?.focus());
 }
 async function removeChatItem(agent, item = "", cardId = "") {
   if (!agent) return;
   if (item === "hive") {
     const dialog = $("#remove-hive");
-    $("#remove-hive-title").textContent = `¿Eliminar la colmena «${agent.name}»?`;
+    $("#remove-hive-title").textContent = `¿Eliminar el grupo «${agent.name}»?`;
     dialog.returnValue = "";
     dialog.showModal();
     await new Promise(resolve => dialog.addEventListener("close", resolve, { once: true }));
@@ -4361,12 +4559,15 @@ async function removeChatItem(agent, item = "", cardId = "") {
       if (draftOwner === key) draftOwner = "";
       if (selConsultId === agent.id) selConsultId = "";
       if (teamId === agent.id) teamId = "";
-      if (item) collapsedHives.delete(agent.hiveId);
+      if (item) {
+        collapsedHives.delete(agent.hiveId);
+        if (swHive === agent.hiveId) { swHive = CH.hives?.[0]?.id || ""; swConfigFor = ""; }
+      }
     }
     renderDock();
-    if (view === "colmena") loadSwarm(false);
+    loadSwarm(false);
     if (document.activeElement === document.body) (railOff ? $("#chat-new") : $('.rail-groups [aria-pressed="true"]'))?.focus();
-    toast(item === "hive" ? "Colmena eliminada" : item === "executor" ? "Registro eliminado" : "Chat eliminado");
+    toast(item === "hive" ? "Grupo eliminado" : item === "executor" ? "Registro eliminado" : "Chat eliminado");
   } catch (err) { toast(err.message || "No se pudo eliminar."); }
 }
 async function assignRole(id, role) {
@@ -4375,7 +4576,9 @@ async function assignRole(id, role) {
   });
   if (!r.ok) return toast(await r.text());
   CH = (await r.json()).chats;
-  selectChat(CH.agents.find(a => a.id === id));
+  const updated = CH.agents.find(a => a.id === id);
+  if (updated) selectChat(updated);
+  loadSwarm(false);
 }
 $("#rail-search").addEventListener("sl-input", (e) => { railQuery = e.target.value; renderDock(); });
 $("#dock").addEventListener("sl-select", async (e) => {
@@ -4388,7 +4591,7 @@ $("#dock").addEventListener("sl-select", async (e) => {
   if (act === "stop-swarm") {
     const stopped = await fetch(`/api/swarm/stop?grupo=${encodeURIComponent(cur.hiveId)}`, { method: "POST" });
     if (!stopped.ok) return toast(await stopped.text());
-    toast("Deteniendo colmena…"); setTimeout(() => loadSwarm(false), 350);
+    toast("Deteniendo ejecución…"); setTimeout(() => loadSwarm(false), 350);
     return;
   }
   if (act === "clear") return removeChatItem(cur, "brain");
@@ -4446,8 +4649,10 @@ applyDockLayout();
 renderDock();
 
 const fromHash = location.hash.slice(1);
-let saved = null; try { saved = localStorage.getItem(LS + "-view"); } catch {}
-view = fromHash === "recursos" ? "roadmap" : VIEWS.includes(fromHash) ? fromHash : VIEWS.includes(saved) ? saved : "board";
+const normView = (v) => (v === "recursos" ? "roadmap" : v === "colmena" ? "orquestacion" : v);
+let saved = null; try { saved = normView(localStorage.getItem(LS + "-view")); } catch {}
+const hashView = normView(fromHash);
+view = VIEWS.includes(hashView) ? hashView : VIEWS.includes(saved) ? saved : "board";
 load().then(() => { renderFilters(); render(); listen(); loadSwarm(false); });
 </script>
 <dialog class="ask settings-dialog" id="settings-dialog" aria-label="Configuración">
@@ -4466,15 +4671,31 @@ load().then(() => { renderFilters(); render(); listen(); loadSwarm(false); });
     </section>
   </div>
 </dialog>
-<dialog class="ask settings-dialog" id="rc-dialog" aria-labelledby="rc-title">
-  <section>
-    <div class="prefs-head"><h2 id="rc-title">Entornos locales</h2>
-      <button class="btn ghost sm" id="rc-refresh">Actualizar</button>
-      <button class="btn ghost icon" data-dismiss aria-label="Cerrar">×</button>
+<dialog class="ask settings-dialog rc-local-dialog" id="rc-dialog" aria-labelledby="rc-title">
+  <section class="rc-local">
+    <div class="rc-local-head">
+      <div>
+        <div class="rc-local-title">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.8" y="2.6" width="12.4" height="8.6" rx="1.6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 13.6h5M8 11.2v2.4M5 6.9l1.6-1.5L5 3.9M8 8.2h3" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+          <h2 id="rc-title">Entornos locales</h2>
+        </div>
+        <div class="rc-local-sub" id="rc-summary">Buscando…</div>
+      </div>
+      <div class="rc-local-tools">
+        <button type="button" id="rc-all" class="rc-set-toggle rc-local-all" role="switch" aria-checked="false">
+          <span class="rc-set-toggle-label">Mostrar todo</span>
+          <span class="rc-set-toggle-track"><span></span></span>
+        </button>
+        <button type="button" class="rc-local-icon" id="rc-refresh" title="Buscar otra vez" aria-label="Buscar otra vez">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M13 8a5 5 0 1 1-1.5-3.6M13 2.8v2.6h-2.6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>
+        </button>
+        <button type="button" class="rc-local-icon" data-dismiss title="Cerrar" aria-label="Cerrar">
+          <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4.6 4.6l6.8 6.8M11.4 4.6l-6.8 6.8" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+        </button>
+      </div>
     </div>
-    <div id="rc-status" role="status"></div>
-    <div id="rc-summary" hidden><span></span><label>Mostrar todo <input id="rc-all" class="addon-toggle" type="checkbox" role="switch"></label></div>
-    <div id="rc-list"></div>
+    <div id="rc-status" class="rc-local-status" role="status"></div>
+    <div id="rc-list" class="rc-local-list"></div>
   </section>
 </dialog>
 <script type="module" src="/addons/settings.js"></script>

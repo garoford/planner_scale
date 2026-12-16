@@ -4,7 +4,7 @@
 const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
-const { DATA_DIR, LOGS_DIR, normEffort, logDebug, readBoard, readSwarmState } = require("./store");
+const { DATA_DIR, LOGS_DIR, normEffort, logDebug, readBoard, readSwarmState, deleteGroupBoard, clearDebug } = require("./store");
 const runners = require("./runners");
 const { buildChatCommand, createStreamTranslator, stripAnsi } = require("./translator");
 
@@ -59,6 +59,16 @@ function defaultStore() {
   return { version: 1, agents: [] };
 }
 
+function normGroupConfig(cfg) {
+  const c = cfg && typeof cfg === "object" ? cfg : {};
+  const mp = Number(c.maxParallel);
+  return {
+    plan: String(c.plan || "").trim(),
+    maxParallel: Number.isFinite(mp) && mp >= 1 ? Math.min(12, Math.round(mp)) : 3,
+    testCmd: String(c.testCmd || "").trim().slice(0, 300),
+  };
+}
+
 function readChats() {
   try {
     const d = JSON.parse(fs.readFileSync(CHATS_FILE, "utf8"));
@@ -66,10 +76,13 @@ function readChats() {
     // Si el servidor reinició, ningún agente quedó corriendo en memoria
     for (const a of d.agents) {
       if (a.status === "running" && !activeRuns.has(a.id)) a.status = "idle";
-      // Las conversaciones de coordinación anteriores conservan su historial como colmenas.
+      // Las conversaciones de coordinación anteriores conservan su historial como grupos de orquestación.
       if (["orchestrator", "head"].includes(a.role)) a.role = "brain";
       a.role ||= "consult";
-      if (a.role === "brain") a.hiveId ||= hiveKey(a);
+      if (a.role === "brain") {
+        a.hiveId ||= hiveKey(a);
+        a.config = normGroupConfig(a.config);
+      }
       a.messages = Array.isArray(a.messages) ? a.messages : [];
     }
     return d;
@@ -86,7 +99,7 @@ function writeChats(d) {
   return d;
 }
 
-const roles = { consult: "Consulta", brain: "Colmena" };
+const roles = { consult: "Consulta", brain: "Orquestación" };
 function hiveKey(a) {
   return a.id + "-" + (Date.parse(a.createdAt) || 0);
 }
@@ -118,7 +131,7 @@ function nextAgentId(agents) {
   return "a" + (max + 1);
 }
 
-function addAgent(d, { name = "", role = "consult", cli = "", model = "", effort = "" } = {}) {
+function addAgent(d, { name = "", role = "consult", cli = "", model = "", effort = "", config = null, initialMessage = "" } = {}) {
   checkRole(role);
   const def = pickDefaultCliModel(role);
   const id = nextAgentId(d.agents);
@@ -128,7 +141,21 @@ function addAgent(d, { name = "", role = "consult", cli = "", model = "", effort
   if (cli && role !== "consult") {
     const runner = runners.readRunners().clis.find(c => c.id === cli);
     if (!runner || (model && model !== "default" && !runner.models.includes(model)))
-      throw new Error("El modelo solicitado no está disponible en Colmena.");
+      throw new Error("El modelo solicitado no está disponible en Orquestación.");
+  }
+  const now = new Date().toISOString();
+  const messages = [];
+  const initText = String(initialMessage || "").trim();
+  if (role === "brain" && initText) {
+    messages.push({
+      id: "m" + Date.now().toString(36) + "a",
+      role: "assistant",
+      ts: now,
+      text: initText,
+      thinking: "",
+      tools: [],
+      streaming: false,
+    });
   }
   const agent = {
     id,
@@ -139,11 +166,15 @@ function addAgent(d, { name = "", role = "consult", cli = "", model = "", effort
     effort: normEffort(effort) || "",
     cliSessionId: "",
     status: "idle",
-    createdAt: new Date().toISOString(),
-    updatedAt: new Date().toISOString(),
-    messages: [],
+    createdAt: now,
+    updatedAt: now,
+    messages,
   };
-  if (role === "brain") agent.hiveId = hiveKey(agent);
+  if (role === "brain") {
+    agent.hiveId = hiveKey(agent);
+    agent.config = normGroupConfig(config);
+    runners.initGroupTiers(agent.hiveId);
+  }
   d.agents.push(agent);
   return agent;
 }
@@ -163,8 +194,12 @@ function updateAgent(id, patch = {}) {
   if (patch.role != null && patch.role !== a.role) {
     if (activeRuns.has(id)) throw new Error("Espera a que termine la respuesta para cambiar de rol.");
     checkRole(patch.role);
-    if (hiveRunning(a)) throw new Error("La colmena está ejecutando tarjetas.");
-    if (patch.role === "brain") a.hiveId ||= hiveKey(a);
+    if (hiveRunning(a)) throw new Error("Este grupo está ejecutando tarjetas.");
+    if (patch.role === "brain") {
+      a.hiveId ||= hiveKey(a);
+      a.config = normGroupConfig(a.config);
+      runners.initGroupTiers(a.hiveId);
+    }
     a.role = patch.role;
     a.cliSessionId = "";
   }
@@ -175,6 +210,9 @@ function updateAgent(id, patch = {}) {
     const ef = patch.effort ? normEffort(patch.effort) : "";
     if (patch.effort && !ef) throw new Error(`Nivel de razonamiento "${patch.effort}" inválido`);
     a.effort = ef || "";
+  }
+  if (patch.config != null && a.role === "brain") {
+    a.config = normGroupConfig({ ...(a.config || {}), ...(patch.config || {}) });
   }
   a.updatedAt = new Date().toISOString();
   writeChats(d);
@@ -187,7 +225,7 @@ function deleteAgent(id, { hiveId = "", item = "", cardId = "", createdAt = "" }
   const a = d.agents.find(x => x.id === id);
   if (!a || (createdAt && a.createdAt !== createdAt)) throw new Error("La conversación cambió. Actualiza el panel.");
   if (a.role === "brain") {
-    if (hiveId !== a.hiveId || !/^a\d+-\d+$/.test(hiveId)) throw new Error("La colmena cambió. Actualiza el panel.");
+    if (hiveId !== a.hiveId || !/^a\d+-\d+$/.test(hiveId)) throw new Error("El grupo cambió. Actualiza el panel.");
     const dir = path.join(LOGS_DIR, hiveId);
     if (item === "executor") {
       if (!/^[\w-]+$/.test(cardId)) throw new Error("Tarjeta inválida.");
@@ -197,7 +235,7 @@ function deleteAgent(id, { hiveId = "", item = "", cardId = "", createdAt = "" }
       notifyChange();
       return;
     }
-    if (activeRuns.has(id) || hiveRunning(a)) throw new Error("Detén la ejecución de la colmena antes de borrar.");
+    if (activeRuns.has(id) || hiveRunning(a)) throw new Error("Detén la ejecución del grupo antes de borrar.");
     if (item === "brain") {
       a.messages = [];
       a.cliSessionId = "";
@@ -209,10 +247,13 @@ function deleteAgent(id, { hiveId = "", item = "", cardId = "", createdAt = "" }
           if (/^[\w-]+\.log$/.test(file)) fs.unlinkSync(path.join(dir, file));
         }
       }
+      runners.deleteGroupTiers(hiveId);
+      deleteGroupBoard(hiveId);
+      clearDebug({ hiveId });
       d.agents.splice(d.agents.indexOf(a), 1);
-    } else throw new Error("Selecciona el chat o la colmena que quieres eliminar.");
+    } else throw new Error("Selecciona el chat o el grupo que quieres eliminar.");
   } else {
-    if (item || hiveId) throw new Error("El chat ya no pertenece a la colmena.");
+    if (item || hiveId) throw new Error("El chat ya no pertenece al grupo.");
     if (activeRuns.has(id)) throw new Error("Detén la respuesta antes de eliminar el chat.");
     d.agents.splice(d.agents.indexOf(a), 1);
   }
@@ -247,13 +288,19 @@ function buildPromptForAgent(agent, userText, files, agents) {
   if (agent.role === "brain") {
     const st = readSwarmState();
     const workers = st.running && st.hiveId === agent.hiveId ? Object.values(st.workers || {}) : [];
-    parts.push(`Eres el cerebro de la colmena "${agent.name}". Planifica, asigna tareas por nivel y supervisa los cambios y pruebas de tus ejecutores.`,
-      `Para ejecutar cuando lo pida el usuario usa node plan/cli.js swarm --grupo ${agent.hiveId} con el filtro de plan o tarjeta que corresponda.`,
+    const cfg = normGroupConfig(agent.config);
+    parts.push(`Eres el cerebro del grupo de orquestación "${agent.name}". Planifica, asigna tareas por nivel y supervisa los cambios y pruebas de tus ejecutores.`,
+      `Configuración actual del grupo: paralelo=${cfg.maxParallel}${cfg.plan ? `, plan=${cfg.plan}` : ""}${cfg.testCmd ? `, prueba="${cfg.testCmd}"` : ""}.`,
+      `Regla de confirmación: antes de lanzar la ejecución paralela, informa claramente al usuario cuántos agentes paralelos (--max N) usarás y qué tarjetas/niveles ejecutará cada uno, y espera su confirmación.`,
+      `Cuando el usuario confirme, ejecuta: node plan/cli.js swarm --grupo ${agent.hiveId} --max ${cfg.maxParallel}${cfg.plan ? " --plan " + cfg.plan : ""}${cfg.testCmd ? ' --test "' + cfg.testCmd + '"' : ""} (ajusta --max o --card si el usuario pide cambios).`,
       "Tus ejecutores activos: " + JSON.stringify(workers),
-      "Muro compartido del proyecto: " + JSON.stringify(readBoard({ limit: 6 })).slice(-3000));
+      "Tablero compartido del grupo: " + JSON.stringify(readBoard({ limit: 6, hiveId: agent.hiveId })).slice(-3000));
   } else {
-    parts.push("Estás en General. Colmenas existentes: " + JSON.stringify(agents.filter(a => a.role === "brain").map(a => a.name)),
-      'Si te piden crear una colmena, usa node plan/cli.js colmena "Nombre" [cli:modelo]. El chat nuevo será su cerebro. No inicies tareas sin petición.');
+    parts.push("Estás en General. Grupos de orquestación existentes: " + JSON.stringify(agents.filter(a => a.role === "brain").map(a => a.name)),
+      "Si el usuario te pide orquestar trabajo o crear un grupo de orquestación:",
+      "1. Revisa el plan y tarjetas listas (`node plan/cli.js`), define las tarjetas/scopes si faltan y calcula cuántos agentes en paralelo (--max N, entre 1 y 6) conviene usar según tarjetas independientes sin solape de scope.",
+      '2. Crea el grupo con: node plan/cli.js orquestacion "Nombre" [cli:modelo] [--plan <id>] [--max <n>] [--test "<cmd>"] [--resumen "Propuesta detallada indicando cuántos agentes paralelos usarás, qué tarjetas y niveles ejecutará cada uno, y preguntando al usuario si confirma iniciar la ejecución"].',
+      "3. NO lances `swarm` automáticamente desde General: al crear el grupo la interfaz pasará todo a Orquestación (a su Cerebro) para que el usuario confirme el número de agentes paralelos y autorice el inicio.");
   }
   parts.push(userText || "Revisa los archivos adjuntos.");
 
@@ -311,12 +358,12 @@ function sendMessage(id, { text = "", files = [] } = {}) {
   agent.messages.push(userMsg, asstMsg);
   // Las peticiones simples se resuelven en una sola escritura y sin gastar un turno.
   const request = agent.role === "consult" && !cleanFiles.length &&
-    cleanText.match(/^(?:por favor,?\s+)?(?:crea|crear|créame|creame) (?:una? |el |la )?(?:colmena|grupo de orquestación|cerebro|cabeza)(?: (?:llamad[oa]|de nombre) ["«]?([^"»]+?)["»]?)?(?: con ([a-z0-9_-]+:[^\s]+?))?[.!]?$/i);
+    cleanText.match(/^(?:por favor,?\s+)?(?:crea|crear|créame|creame) (?:una? |el |la )?(?:grupo(?: de orquestaci[oó]n)?|orquestaci[oó]n|colmena|cerebro|cabeza)(?: (?:llamad[oa]|de nombre) ["«]?([^"»]+?)["»]?)?(?: con ([a-z0-9_-]+:[^\s]+?))?[.!]?$/i);
   if (request) {
     const created = addAgent(d, { role: "brain", name: request[1], ...(request[2] ? runners.parseSpec(request[2]) : {}) });
     asstMsg.streaming = false;
     asstMsg.createdAgent = { id: created.id, createdAt: created.createdAt };
-    asstMsg.text = `Creé **${created.name}** en Orquestación. Cerebro: ${created.cli} · ${created.model}. Puedes cambiarlo en su chat.`;
+    asstMsg.text = `Creé el grupo **${created.name}** en Orquestación. Cerebro: ${created.cli} · ${created.model}. Puedes cambiarlo en su chat.`;
     agent.updatedAt = now;
     agent.status = "idle";
     writeChats(d);
@@ -431,6 +478,7 @@ function sendMessage(id, { text = "", files = [] } = {}) {
     logDebug({
       src: "chat",
       op: agent.role + "_turn",
+      hiveId: agent.role === "brain" ? agent.hiveId : "",
       runner: `${agent.cli}:${agent.model}`,
       ok,
       ms,
