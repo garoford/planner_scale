@@ -230,7 +230,7 @@ function deleteAgent(id, { hiveId = "", item = "", cardId = "", createdAt = "" }
     if (item === "executor") {
       if (!/^[\w-]+$/.test(cardId)) throw new Error("Tarjeta inválida.");
       const st = readSwarmState();
-      if (st.running && st.hiveId === hiveId && st.workers?.[cardId]) throw new Error("Espera a que termine el ejecutor.");
+      if (st.running && st.hiveId === hiveId && st.workers?.[cardId]) throw new Error("Espera a que termine el intérprete.");
       fs.rmSync(path.join(dir, cardId + ".log"), { force: true });
       notifyChange();
       return;
@@ -281,7 +281,7 @@ function buildPromptForAgent(agent, userText, files, agents) {
     }
     parts.push("");
   }
-  if (agent.messages.length <= 2) {
+  if (!agent.cliSessionId) {
     parts.push("Trabajas dentro de este proyecto con planner_scale (lee plan/AGENTS.md o usa `node plan/cli.js` si necesitas ver o editar el plan).");
     parts.push("");
   }
@@ -289,18 +289,18 @@ function buildPromptForAgent(agent, userText, files, agents) {
     const st = readSwarmState();
     const workers = st.running && st.hiveId === agent.hiveId ? Object.values(st.workers || {}) : [];
     const cfg = normGroupConfig(agent.config);
-    parts.push(`Eres el cerebro del grupo de orquestación "${agent.name}". Planifica, asigna tareas por nivel y supervisa los cambios y pruebas de tus ejecutores.`,
+    parts.push(`Eres el compositor del grupo de orquestación "${agent.name}". Planifica, asigna tareas por nivel y supervisa los cambios y pruebas de tus intérpretes.`,
       `Configuración actual del grupo: paralelo=${cfg.maxParallel}${cfg.plan ? `, plan=${cfg.plan}` : ""}${cfg.testCmd ? `, prueba="${cfg.testCmd}"` : ""}.`,
-      `Regla de confirmación: antes de lanzar la ejecución paralela, informa claramente al usuario cuántos agentes paralelos (--max N) usarás y qué tarjetas/niveles ejecutará cada uno, y espera su confirmación.`,
+      `Regla de confirmación: antes de lanzar la ejecución paralela, informa claramente al usuario cuántos intérpretes paralelos (--max N) usarás y qué tarjetas/niveles ejecutará cada uno, y espera su confirmación.`,
       `Cuando el usuario confirme, ejecuta: node plan/cli.js swarm --grupo ${agent.hiveId} --max ${cfg.maxParallel}${cfg.plan ? " --plan " + cfg.plan : ""}${cfg.testCmd ? ' --test "' + cfg.testCmd + '"' : ""} (ajusta --max o --card si el usuario pide cambios).`,
-      "Tus ejecutores activos: " + JSON.stringify(workers),
+      "Tus intérpretes activos: " + JSON.stringify(workers),
       "Tablero compartido del grupo: " + JSON.stringify(readBoard({ limit: 6, hiveId: agent.hiveId })).slice(-3000));
   } else {
     parts.push("Estás en General. Grupos de orquestación existentes: " + JSON.stringify(agents.filter(a => a.role === "brain").map(a => a.name)),
       "Si el usuario te pide orquestar trabajo o crear un grupo de orquestación:",
-      "1. Revisa el plan y tarjetas listas (`node plan/cli.js`), define las tarjetas/scopes si faltan y calcula cuántos agentes en paralelo (--max N, entre 1 y 6) conviene usar según tarjetas independientes sin solape de scope.",
-      '2. Crea el grupo con: node plan/cli.js orquestacion "Nombre" [cli:modelo] [--plan <id>] [--max <n>] [--test "<cmd>"] [--resumen "Propuesta detallada indicando cuántos agentes paralelos usarás, qué tarjetas y niveles ejecutará cada uno, y preguntando al usuario si confirma iniciar la ejecución"].',
-      "3. NO lances `swarm` automáticamente desde General: al crear el grupo la interfaz pasará todo a Orquestación (a su Cerebro) para que el usuario confirme el número de agentes paralelos y autorice el inicio.");
+      "1. Revisa el plan y tarjetas listas (`node plan/cli.js`), define las tarjetas/scopes si faltan y calcula cuántos intérpretes en paralelo (--max N, entre 1 y 6) conviene usar según tarjetas independientes sin solape de scope.",
+      '2. Crea el grupo con: node plan/cli.js orquestacion "Nombre" [cli:modelo] [--plan <id>] [--max <n>] [--test "<cmd>"] [--resumen "Propuesta detallada indicando cuántos intérpretes paralelos usarás, qué tarjetas y niveles ejecutará cada uno, y preguntando al usuario si confirma iniciar la ejecución"].',
+      "3. NO lances `swarm` automáticamente desde General: al crear el grupo la interfaz pasará todo a Orquestación (a su Compositor) para que el usuario confirme el número de intérpretes paralelos y autorice el inicio.");
   }
   parts.push(userText || "Revisa los archivos adjuntos.");
 
@@ -358,12 +358,12 @@ function sendMessage(id, { text = "", files = [] } = {}) {
   agent.messages.push(userMsg, asstMsg);
   // Las peticiones simples se resuelven en una sola escritura y sin gastar un turno.
   const request = agent.role === "consult" && !cleanFiles.length &&
-    cleanText.match(/^(?:por favor,?\s+)?(?:crea|crear|créame|creame) (?:una? |el |la )?(?:grupo(?: de orquestaci[oó]n)?|orquestaci[oó]n|colmena|cerebro|cabeza)(?: (?:llamad[oa]|de nombre) ["«]?([^"»]+?)["»]?)?(?: con ([a-z0-9_-]+:[^\s]+?))?[.!]?$/i);
+    cleanText.match(/^(?:por favor,?\s+)?(?:crea|crear|créame|creame) (?:una? |el |la )?(?:grupo(?: de orquestaci[oó]n)?|orquestaci[oó]n|colmena|compositor|cerebro|cabeza)(?: (?:llamad[oa]|de nombre) ["«]?([^"»]+?)["»]?)?(?: con ([a-z0-9_-]+:[^\s]+?))?[.!]?$/i);
   if (request) {
     const created = addAgent(d, { role: "brain", name: request[1], ...(request[2] ? runners.parseSpec(request[2]) : {}) });
     asstMsg.streaming = false;
     asstMsg.createdAgent = { id: created.id, createdAt: created.createdAt };
-    asstMsg.text = `Creé el grupo **${created.name}** en Orquestación. Cerebro: ${created.cli} · ${created.model}. Puedes cambiarlo en su chat.`;
+    asstMsg.text = `Creé el grupo **${created.name}** en Orquestación. Compositor: ${created.cli} · ${created.model}. Puedes cambiarlo en su chat.`;
     agent.updatedAt = now;
     agent.status = "idle";
     writeChats(d);

@@ -80,7 +80,7 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
     relevant.forEach((e) => lines.push(`- [${e.kind}${e.card ? " " + e.card : ""}] ${e.msg}`));
   }
   lines.push(
-    "\n## Reglas del trabajador (colmena)",
+    "\n## Reglas del intérprete (orquestación)",
     `- Trabajas en un git worktree aislado en la rama plan/${card.id}. NO hagas git merge ni cambies de rama.`,
     `- Para marcar pasos o publicar contratos/hallazgos usa: node "${cliPath}" check ${card.id} <n> · node "${cliPath}" post contract "…" --tarjeta ${card.id}`,
     `- Si algo bloquea la tarea o falta una decisión del usuario, NO improvises: ejecuta node "${cliPath}" hold ${card.id} "motivo" y detente.`,
@@ -220,7 +220,7 @@ async function runSwarm(opts = {}) {
   const hiveId = opts.hiveId || process.env.PLANNER_HIVE || "";
   if (hiveId && (!/^a\d+-\d+$/.test(hiveId) || !require("./chat").readChats().agents.some(a => a.role === "brain" && a.hiveId === hiveId)))
     throw new Error("El grupo de orquestación indicado no existe.");
-  if (process.env.PLANNER_HIVE && hiveId !== process.env.PLANNER_HIVE) throw new Error("El cerebro pertenece a otro grupo de orquestación.");
+  if (process.env.PLANNER_HIVE && hiveId !== process.env.PLANNER_HIVE) throw new Error("El compositor pertenece a otro grupo de orquestación.");
   const planFilter = opts.plan || "";
   const cardFilter = opts.card || "";
   const testCmd = opts.testCmd || "";
@@ -232,7 +232,7 @@ async function runSwarm(opts = {}) {
 
   // 1. Verificar repositorio Git
   const top = await execGit(["rev-parse", "--show-toplevel"], process.cwd());
-  if (!top.ok) throw new Error("La colmena requiere un repositorio Git (no se encontró .git).");
+  if (!top.ok) throw new Error("La orquestación requiere un repositorio Git (no se encontró .git).");
   const repoRoot = top.stdout;
   const br = await execGit(["rev-parse", "--abbrev-ref", "HEAD"], repoRoot);
   const baseBranch = br.ok ? br.stdout : "main";
@@ -310,7 +310,7 @@ async function runSwarm(opts = {}) {
   const onStop = () => {
     if (stopping) return;
     stopping = true;
-    log("Deteniendo colmena…");
+    log("Deteniendo ejecución…");
     for (const ch of activeChildren) { try { ch.kill("SIGTERM"); } catch {} }
     updatePlan((S) => {
       for (const cid of workers.keys()) {

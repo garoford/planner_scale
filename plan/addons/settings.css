@@ -7,7 +7,7 @@ dialog.settings-dialog { width: min(680px, calc(100vw - 28px)); max-height: 85dv
 .settings-grid nav { background: var(--side); padding: 18px 10px; }
 .settings-grid nav h2 { padding: 6px 10px 19px; }
 .settings-dialog section { padding: 18px 22px 24px; min-width: 0; }
-.prefs-head, .prefs-row, .env-actions { display: flex; align-items: center; gap: 10px; }
+.prefs-head, .prefs-row { display: flex; align-items: center; gap: 10px; }
 .prefs-head { padding-bottom: 14px; }
 .prefs-head h2, .prefs-row > :first-child { margin-right: auto; }
 .prefs-head [data-dismiss] { font-size: 21px; }

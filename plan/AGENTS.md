@@ -25,7 +25,7 @@ desde la raíz del proyecto.
 - `adjuntar <id> "ruta" […]`: png, jpg, gif, webp, avif o PDF. `limpiar`: borra adjuntos huérfanos.
 - `validar`: después de editar el JSON a mano.
 - Orquestación y runners:
-  - `orquestacion "Nombre" [cli:modelo] [--plan id] [--max N] [--test "cmd"] [--resumen "…"]`: crea un grupo de orquestación independiente con su cerebro, paralelismo propuesto y resumen de confirmación.
+  - `orquestacion "Nombre" [cli:modelo] [--plan id] [--max N] [--test "cmd"] [--resumen "…"]`: crea un grupo de orquestación independiente con su compositor, paralelismo propuesto y resumen de confirmación.
   - `runners [--raw] [--grupo id]`: muestra los niveles (`alto`, `medio`, `bajo`) en orden de prioridad, puntajes, cuotas y CLIs sin clasificar; con `--raw` muestra el inventario bruto completo.
   - `scan`: vuelve a barrer CLIs y modelos de la máquina (no clasifica niveles).
   - `rank [--grupo id] [--alto-pct 80] [--medio-pct 50]`: clasifica y ordena los modelos de los CLIs autenticados según el Intelligence Index de `artificialanalysis.ai/leaderboards/models`.
@@ -76,7 +76,7 @@ Si el resumen dice «Plan vacío»:
 Trabajo nuevo: `nueva`, no lo hagas sin registrar. Dudas: `nota <id> "Duda: …"` y pregunta.
 
 ## Orquestación en paralelo (multi-CLI por grupos)
-- **Grupos independientes:** cada grupo de orquestación tiene su propio cerebro, niveles (`alto`/`medio`/`bajo`), configuración de ejecución, pausas, tablero y registro. Usa `--grupo <id>` (o la variable `PLANNER_HIVE` que reciben automáticamente el cerebro y sus ejecutores).
+- **Grupos independientes:** cada grupo de orquestación tiene su propio compositor, niveles (`alto`/`medio`/`bajo`), configuración de ejecución, pausas, tablero y registro. Usa `--grupo <id>` (o la variable `PLANNER_HIVE` que reciben automáticamente el compositor y sus intérpretes).
 - **No te limites a tu propio CLI:** al orquestar un plan, aprovecha **todos** los CLIs con autenticación activa que aparecen en `plan/data/runners.json` ejecutando `node plan/cli.js swarm` (en vez de lanzar solo subagentes de tu propia sesión).
 - **Clasificación por ranking (Artificial Analysis):**
   1. Ejecuta `node plan/cli.js rank` (con `--grupo <id>` si aplica) para clasificar y ordenar automáticamente los modelos autenticados según el Intelligence Index de `artificialanalysis.ai/leaderboards/models` (`alto` ≥80% del líder, `medio` 50–80%, `bajo` <50%; ante empate de puntaje prioriza el CLI nativo del proveedor). Los modelos sin puntaje en el ranking se omiten y pueden añadirse a mano con `tier` o `classify`.

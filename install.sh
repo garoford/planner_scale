@@ -68,6 +68,9 @@ if [ -f "$DEST/runners.js" ] && [ -z "${PLANNER_NO_SCAN:-}" ]; then
   note "Buscando CLIs y modelos…"
   if summary=$(node "$DEST/runners.js" scan --quiet); then
     note "${summary:-Detección completada.}"
+    if rank_out=$(node "$DEST/runners.js" rank 2>/dev/null | head -n 1); then
+      note "$rank_out"
+    fi
   else
     note "No se completó la detección. Puedes repetirla desde el chat."
   fi

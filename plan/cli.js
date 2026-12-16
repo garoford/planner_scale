@@ -18,7 +18,7 @@
 //   node plan/cli.js set <id> <campo> "valor"   cambia un campo (title, area, phase, priority, tier, depends, scope…)
 //
 // Orquestación (grupos, ejecución paralela, tablero compartido y runners):
-//   node plan/cli.js orquestacion "Nombre" [cli:modelo] [--plan id] [--max N] [--test "cmd"] [--resumen "…"]   crea un grupo con su cerebro y configuración
+//   node plan/cli.js orquestacion "Nombre" [cli:modelo] [--plan id] [--max N] [--test "cmd"] [--resumen "…"]   crea un grupo con su compositor y configuración
 //   node plan/cli.js scan                barrido bruto de CLIs instalados y modelos (sin clasificar)
 //   node plan/cli.js rank [--grupo id]   clasifica y ordena tiers según Artificial Analysis
 //   node plan/cli.js runners [--raw] [--grupo id]   estado de tiers/cuotas (o inventario bruto)
