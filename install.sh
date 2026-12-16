@@ -54,13 +54,39 @@ done
 if [ -f "$DEST/data/plan.json" ]; then
   note "Se conserva el plan y su historial."
 else
-  cp "$src/data/plan.json" "$DEST/data/plan.json"
-  note "Nuevo plan para ${PWD##*/}"
-  # Plan nuevo: lleva el nombre de la carpeta del proyecto (se cambia luego en la página)
+  note "Nuevo plan vacío para ${PWD##*/}"
+  # Último filtro: siempre instala un plan.json limpio y vacío aunque la fuente tuviera datos de prueba.
   PROJECT_NAME=$(basename "$PWD") node -e '
-    const fs = require("fs"), f = process.argv[1], p = JSON.parse(fs.readFileSync(f, "utf8"));
-    if (!p.project) { p.project = process.env.PROJECT_NAME; fs.writeFileSync(f, JSON.stringify(p, null, 2) + "\n"); }
-  ' "$DEST/data/plan.json"
+    const fs = require("fs"), src = process.argv[1], dst = process.argv[2];
+    let tpl = {};
+    try { tpl = JSON.parse(fs.readFileSync(src, "utf8")); } catch {}
+    const defCols = [
+      { id: "ideas", name: "Ideas" },
+      { id: "definir", name: "Por definir" },
+      { id: "listo", name: "Listo para construir" },
+      { id: "curso", name: "En curso" },
+      { id: "hecho", name: "Hecho" },
+    ];
+    const defGuide = [
+      "Por definir: solo lo que espera una decisión del usuario, con «Falta decidir: …» en las notas. Lo decidido va a Listo para construir.",
+      "Lo que el usuario decide se registra en Decisiones.",
+      "El orden de construcción lo da la fase, no la columna.",
+    ];
+    const fresh = {
+      version: 2,
+      project: process.env.PROJECT_NAME || "",
+      columns: defCols,
+      areas: [],
+      phases: [],
+      plans: [{ id: "plan-1", name: "Plan 1" }],
+      cards: [],
+      decisions: [],
+      flows: [],
+      guide: Array.isArray(tpl.guide) && tpl.guide.length ? tpl.guide : defGuide,
+      updated: new Date().toISOString(),
+    };
+    fs.writeFileSync(dst, JSON.stringify(fresh, null, 2) + "\n");
+  ' "$src/data/plan.json" "$DEST/data/plan.json"
 fi
 
 step 4 "Configurar agentes"
