@@ -327,6 +327,34 @@ async function runSwarm(opts = {}) {
   process.on("SIGINT", onStop);
   process.on("SIGTERM", onStop);
 
+  // Cuota en vivo: mientras corre la orquestación se vuelve a preguntar a cada CLI
+  // (cada uno con su propia antigüedad máxima) y se avisa en el muro cuando uno se agota o vuelve.
+  const quotaLow = new Map(); // cliId -> boolean
+  const checkQuotaCrossings = (d) => {
+    const thr = minQuotaPct ?? d.minQuotaPct ?? runners.DEFAULT_MIN_QUOTA_PCT;
+    for (const c of d.clis || []) {
+      const blocking = (c.quota || []).filter((q) => !q.payAsYouGo && typeof q.remainingPct === "number");
+      if (!blocking.length) continue;
+      const min = blocking.reduce((a, b) => (b.remainingPct < a.remainingPct ? b : a));
+      const low = min.remainingPct < thr;
+      const was = quotaLow.get(c.id);
+      quotaLow.set(c.id, low);
+      if (was === undefined || was === low) continue;
+      const reset = min.resetAt ? ` · vuelve ${String(min.resetAt).replace("T", " ").slice(0, 16)}` : "";
+      appendBoard({ kind: "quota", runner: c.id, hiveId, msg: low
+        ? `${c.id} bajó a ${min.remainingPct}% (${min.window}); deja de recibir tarjetas${reset}`
+        : `${c.id} recuperó cuota (${min.remainingPct}% ${min.window}); vuelve a recibir tarjetas` });
+    }
+  };
+  checkQuotaCrossings(rData);
+  let quotaBusy = false;
+  const quotaTimer = skipQuota ? null : setInterval(() => {
+    if (quotaBusy || stopping) return;
+    quotaBusy = true;
+    runners.refreshQuotas().then(checkQuotaCrossings).catch(() => {}).finally(() => { quotaBusy = false; });
+  }, 60 * 1000);
+  quotaTimer?.unref?.();
+
   appendBoard({ kind: "info", agent: "swarm", hiveId, msg: `Orquestación iniciada (máx ${maxParallel} en paralelo, rama ${baseBranch}${planFilter ? ", plan " + planFilter : ""})` });
 
   // Cola Single-Writer para integrar ramas a la rama base una por una
@@ -571,7 +599,7 @@ async function runSwarm(opts = {}) {
       // Conserva el avance parcial del worktree y cede la tarjeta a otro CLI del MISMO tier.
       if (!res.ok && isQuota) {
         const cd = runners.markCooldown(runner.spec, { output: res.tail, reason: "quota" });
-        await runners.refreshQuotas({ force: true }).catch(() => {});
+        await runners.refreshQuotas({ force: true }).then(checkQuotaCrossings).catch(() => {});
         const exClis = exhaustedClisByCard.get(card.id) || new Set();
         exClis.add(runner.cli);
         exhaustedClisByCard.set(card.id, exClis);
@@ -688,6 +716,7 @@ async function runSwarm(opts = {}) {
     await Promise.allSettled([...runningPromises]);
     await mergeChain;
   } finally {
+    if (quotaTimer) clearInterval(quotaTimer);
     process.removeListener("SIGINT", onStop);
     process.removeListener("SIGTERM", onStop);
     syncState(false);

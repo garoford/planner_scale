@@ -453,7 +453,18 @@ function sendMessage(id, { text = "", files = [] } = {}) {
     }
   }, agent.cli);
 
-  child.stdout.setEncoding("utf8").on("data", (chunk) => translator.push(chunk));
+  // Claude trae su cuota en cada respuesta (rate_limit_event): se guarda para el orquestador sin coste extra.
+  let rlPending = "";
+  let rlLast = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk) => {
+    translator.push(chunk);
+    if (agent.cli !== "claude") return;
+    rlPending += chunk;
+    const lines = rlPending.split("\n");
+    rlPending = lines.pop();
+    for (const l of lines) if (l.includes('"rate_limit_event"')) rlLast = l;
+    if (rlPending.length > 65536 && !rlPending.includes("rate_limit_event")) rlPending = "";
+  });
   child.stderr.on("data", (chunk) => {
     const s = stripAnsi(String(chunk));
     stderrTail = (stderrTail + s).slice(-4000);
@@ -463,6 +474,7 @@ function sendMessage(id, { text = "", files = [] } = {}) {
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
     translator.flush();
     activeRuns.delete(id);
+    if (rlLast) { try { runners.ingestQuotaFromOutput("claude", rlLast); } catch {} }
     const ms = Date.now() - startedAt;
     const aborted = runRec.aborted;
     if (agent.cli === "agy" && !aborted && code === 0 && !errText && !textAcc.trim() && !toolsAcc.length) {

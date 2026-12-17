@@ -217,8 +217,14 @@ async function probeGrokBuild() {
     }
   }
   if (!chosen) return null;
+  // `models` consulta al servidor: con la máquina cargada puede tardar o fallar, así que reintenta una vez.
+  const listModels = async () => {
+    let r = await execAsync(chosen.bin, ["models"], 20000);
+    if (!r.ok || !/^\s*[-*]\s+\S/m.test(r.stdout)) r = await execAsync(chosen.bin, ["models"], 20000);
+    return r;
+  };
   const [list, usage] = await Promise.all([
-    execAsync(chosen.bin, ["models"], 8000),
+    listModels(),
     execAsync(chosen.bin, ["usage", "--json"], 10000),
   ]);
   const out = list.out;
@@ -233,6 +239,7 @@ async function probeGrokBuild() {
     if (m && m[1] !== "default") models.push(m[1].trim());
   }
   if (defaultModel) models.unshift(defaultModel);
+  const listed = models.length > 0;
   if (!models.length) models.push("default");
   const quota = parseGrokUsage(usage.stdout);
   return {
@@ -245,7 +252,7 @@ async function probeGrokBuild() {
     ...(defaultModel ? { defaultModel } : {}),
     ...(quota.length ? { quota } : {}),
     models: uniq(models),
-    modelSource: list.ok ? "cli" : "fallback",
+    modelSource: listed ? "cli" : "fallback",
   };
 }
 
@@ -320,7 +327,7 @@ async function probeAgy() {
     models: uniq(models),
     ...(Object.keys(meta).length ? { modelMeta: meta } : {}),
     ...(quota.length ? { quota } : {}),
-    modelSource: list.ok ? "cli" : "fallback",
+    modelSource: Object.keys(meta).length ? "cli" : "fallback",
   };
 }
 
@@ -460,6 +467,23 @@ async function scan() {
     timed("agy", probeAgy),
   ])).filter(Boolean);
 
+  // Si un CLI no entregó su lista esta vez (timeout, red, CLI ocupado), conserva la del barrido anterior
+  // en vez de dejarlo solo con "default"; y conserva la última cuota conocida hasta que se vuelva a consultar.
+  for (const c of found) {
+    const old = (prev.clis || []).find((x) => x.id === c.id);
+    if (!old) continue;
+    const oldReal = (old.models || []).some((m) => m !== "default");
+    const newReal = (c.models || []).some((m) => m !== "default");
+    if (!newReal && oldReal) {
+      c.models = old.models;
+      if (old.modelMeta && !c.modelMeta) c.modelMeta = old.modelMeta;
+      if (old.defaultModel && !c.defaultModel) c.defaultModel = old.defaultModel;
+      c.modelSource = "anterior";
+      logDebug({ src: "scan", op: `probe_${c.id}`, ok: false, error: "sin lista de modelos; se conserva la anterior", meta: { models: c.models.length } });
+    }
+    if (!c.quota && old.quota) { c.quota = old.quota; if (old.quotaAt) c.quotaAt = old.quotaAt; }
+  }
+
   const next = {
     version: 1,
     scannedAt: new Date().toISOString(),
@@ -481,34 +505,174 @@ async function scan() {
   return writeRunners(next);
 }
 
-// Consulta rápida de cuotas/usage/spending en los CLIs instalados antes de asignar tareas.
-// Cachea por defecto 5 minutos para no perder tiempo en cada ola.
-async function refreshQuotas({ force = false, maxAgeMs = 5 * 60 * 1000 } = {}) {
+// Cuota en vivo de Codex: `codex app-server` responde account/rateLimits/read sin gastar tokens.
+function probeCodexQuota(bin = "codex", timeoutMs = 12000) {
+  return new Promise((resolve) => {
+    let child;
+    try { child = require("child_process").spawn(bin, ["app-server"], { stdio: ["pipe", "pipe", "ignore"], env: process.env }); }
+    catch { return resolve({ ok: false, quota: [] }); }
+    let buf = "";
+    let done = false;
+    const finish = (quota) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { child.kill("SIGTERM"); } catch {}
+      resolve({ ok: quota.length > 0, quota });
+    };
+    const timer = setTimeout(() => finish([]), timeoutMs);
+    child.on("error", () => finish([]));
+    child.on("close", () => finish([]));
+    child.stdout.on("data", (chunk) => {
+      buf += String(chunk);
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line.startsWith("{")) continue;
+        let msg;
+        try { msg = JSON.parse(line); } catch { continue; }
+        if (msg.id === 1) {
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "initialized" }) + "\n");
+          child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "account/rateLimits/read" }) + "\n");
+        } else if (msg.id === 2) {
+          finish(parseCodexRateLimits(msg.result));
+        }
+      }
+    });
+    child.stdin.on("error", () => {});
+    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { clientInfo: { name: "planner", version: "1" } } }) + "\n");
+  });
+}
+
+function windowName(mins) {
+  if (mins === 300) return "5h";
+  if (mins === 10080) return "semanal";
+  if (!mins) return "";
+  return mins % 1440 === 0 ? `${mins / 1440}d` : mins % 60 === 0 ? `${mins / 60}h` : `${mins}m`;
+}
+
+const epochIso = (sec) => (typeof sec === "number" && sec > 0 ? new Date(sec * 1000).toISOString() : "");
+
+function parseCodexRateLimits(result) {
+  const rl = result?.rateLimits;
+  if (!rl) return [];
+  const quota = [];
+  for (const w of [rl.primary, rl.secondary]) {
+    if (!w || typeof w.usedPercent !== "number") continue;
+    quota.push({
+      group: rl.planType ? `Plan ${rl.planType}` : "Codex",
+      window: windowName(w.windowDurationMins),
+      remainingPct: Math.max(0, Math.round((100 - w.usedPercent) * 10) / 10),
+      usedPct: w.usedPercent,
+      resetAt: epochIso(w.resetsAt),
+    });
+  }
+  // Límite alcanzado: lo que diga el porcentaje, no hay cuota hasta el reset.
+  if (rl.rateLimitReachedType) for (const q of quota) q.remainingPct = 0;
+  return quota;
+}
+
+// Claude Code solo informa la cuota dentro de una respuesta (evento rate_limit_event de stream-json).
+// Se lee de la salida de cualquier llamada y, si no hay ninguna reciente, con una consulta mínima a haiku.
+function parseClaudeRateLimit(text) {
+  let info = null;
+  for (const line of String(text || "").split(/\r?\n/)) {
+    if (!line.includes("rate_limit_event")) continue;
+    try { const j = JSON.parse(line.trim()); if (j.type === "rate_limit_event" && j.rate_limit_info) info = j.rate_limit_info; } catch {}
+  }
+  if (!info) return [];
+  const wins = info.unifiedWindows || {};
+  const quota = [];
+  for (const [key, w] of Object.entries(wins)) {
+    if (!w || typeof w.utilization !== "number") continue;
+    const used = Math.round(w.utilization * 1000) / 10;
+    quota.push({
+      group: "Claude",
+      window: key === "five_hour" ? "5h" : key === "seven_day" ? "semanal" : key.replace(/_/g, " "),
+      remainingPct: w.status === "rejected" ? 0 : Math.max(0, Math.round((100 - used) * 10) / 10),
+      usedPct: used,
+      resetAt: epochIso(w.resetsAt),
+    });
+  }
+  if (!quota.length && info.status) {
+    quota.push({ group: "Claude", window: info.rateLimitType || "", remainingPct: info.status === "rejected" ? 0 : 100, resetAt: epochIso(info.resetsAt) });
+  }
+  return quota;
+}
+
+async function probeClaudeQuota(bin = "claude") {
+  const res = await execAsync(bin, ["-p", "ok", "--model", "haiku", "--max-turns", "1", "--output-format", "stream-json", "--verbose", "--no-session-persistence"], 60000);
+  const quota = parseClaudeRateLimit(res.stdout);
+  return { ok: quota.length > 0, quota };
+}
+
+// Cada cuánto se vuelve a preguntar a cada CLI. Las consultas gratuitas van cada minuto;
+// la de Claude gasta una llamada mínima, así que espera más (y se ahorra si un trabajador ya la trajo).
+const QUOTA_MAX_AGE_MS = { claude: 5 * 60 * 1000, default: 60 * 1000 };
+
+async function fetchCliQuota(c) {
+  if (c.id === "agy") {
+    const res = await execAsync(c.bin || "agy", ["usage"], 10000);
+    return { ok: res.ok, quota: res.ok ? parseAgyUsage(res.out) : [] };
+  }
+  if (c.id === "grok") {
+    const res = await execAsync(c.bin || "agent", ["usage", "--json"], 10000);
+    return { ok: res.ok, quota: res.ok ? parseGrokUsage(res.stdout) : [] };
+  }
+  if (c.id === "codex") return probeCodexQuota(c.bin || "codex");
+  if (c.id === "claude") return probeClaudeQuota(c.bin || "claude");
+  return null;
+}
+
+// Guarda la cuota de un CLI sobre el runners.json más reciente (no pisa cooldowns escritos entretanto).
+function storeCliQuota(cliId, quota) {
+  if (!Array.isArray(quota) || !quota.length) return null;
+  const d = readRunners();
+  const c = d.clis.find((x) => x.id === cliId);
+  if (!c) return null;
+  c.quota = quota;
+  c.quotaAt = new Date().toISOString();
+  return writeRunners(d);
+}
+
+// Lee la cuota que un CLI dejó en su propia salida (hoy: Claude con stream-json).
+function ingestQuotaFromOutput(cliId, text) {
+  if (cliId !== "claude") return null;
+  const q = parseClaudeRateLimit(text);
+  return q.length ? storeCliQuota(cliId, q) : null;
+}
+
+// Consulta cuotas/usage de los CLIs instalados. Cada CLI tiene su propia antigüedad máxima,
+// así que llamarla a menudo solo pregunta a los que tienen el dato viejo.
+async function refreshQuotas({ force = false, maxAgeMs = null } = {}) {
   const d = readRunners();
   if (!d.clis.length) return d;
-  if (!force && d.quotaCheckedAt && Date.now() - Date.parse(d.quotaCheckedAt) < maxAgeMs) return d;
   const t0 = Date.now();
-  await Promise.all(d.clis.map(async (c) => {
+  const due = d.clis.filter((c) => {
+    if (c.auth === false) return false;
+    if (force) return true;
+    const age = maxAgeMs ?? QUOTA_MAX_AGE_MS[c.id] ?? QUOTA_MAX_AGE_MS.default;
+    return !c.quotaAt || Date.now() - Date.parse(c.quotaAt) >= age;
+  });
+  const results = await Promise.all(due.map(async (c) => {
     const s = Date.now();
-    if (c.id === "agy") {
-      const res = await execAsync(c.bin || "agy", ["usage"], 10000);
-      if (res.ok) {
-        const q = parseAgyUsage(res.out);
-        if (q.length) c.quota = q;
-      }
-      logDebug({ src: "quota", op: "check_agy", ok: res.ok, ms: Date.now() - s, meta: { windows: (c.quota || []).length } });
-    } else if (c.id === "grok") {
-      const res = await execAsync(c.bin || "agent", ["usage", "--json"], 10000);
-      if (res.ok) {
-        const q = parseGrokUsage(res.stdout);
-        if (q.length) c.quota = q;
-      }
-      logDebug({ src: "quota", op: "check_grok", ok: res.ok, ms: Date.now() - s, meta: { windows: (c.quota || []).length } });
-    }
+    const r = await fetchCliQuota(c).catch(() => ({ ok: false, quota: [] }));
+    if (r) logDebug({ src: "quota", op: `check_${c.id}`, ok: r.ok, ms: Date.now() - s, meta: { windows: r.quota.length } });
+    return [c.id, r];
   }));
-  d.quotaCheckedAt = new Date().toISOString();
-  logDebug({ src: "quota", op: "check_total", ok: true, ms: Date.now() - t0 });
-  return writeRunners(d);
+  // Relee antes de escribir: mientras esperábamos, otro proceso pudo marcar cooldowns.
+  const fresh = readRunners();
+  const now = new Date().toISOString();
+  for (const [id, r] of results) {
+    const c = fresh.clis.find((x) => x.id === id);
+    if (!c || !r) continue;
+    if (r.quota.length) c.quota = r.quota;
+    c.quotaAt = now;
+  }
+  fresh.quotaCheckedAt = now;
+  logDebug({ src: "quota", op: "check_total", ok: true, ms: Date.now() - t0, meta: { clis: due.map((c) => c.id) } });
+  return writeRunners(fresh);
 }
 
 // Calcula la cuota restante aplicable a un spec concreto (<cli>:<modelo>).
@@ -1155,7 +1319,7 @@ if (require.main === module) {
 
 module.exports = {
   RUNNERS_FILE, DEFAULT_MIN_QUOTA_PCT, LEADERBOARD_URL, DEFAULT_ALTO_PCT, DEFAULT_MEDIO_PCT,
-  scan, refreshQuotas, quotaForSpec, unclassifiedReport,
+  scan, refreshQuotas, quotaForSpec, unclassifiedReport, ingestQuotaFromOutput, storeCliQuota,
   fetchLeaderboard, rankFromLeaderboard, isNativeCliForModel, matchModelToLeaderboard,
   readRunners, writeRunners, getTiersForGroup, isClassifiedForGroup, initGroupTiers, deleteGroupTiers,
   parseSpec, setTier, setAllTiers,
