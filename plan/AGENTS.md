@@ -18,7 +18,7 @@ desde la raíz del proyecto.
 ## CLI (`node plan/cli.js …`)
 - Sin argumentos: resumen de todo. Úsalo en vez de leer el JSON. `--plan <id>`: solo el tablero de ese plan.
 - `ver <id>`: detalle. Ids: `c` tarjeta, `d` decisión, `fl` flujo.
-- `nueva "título" --col <col> [--plan <id>] [--area <id>] [--fase <id>] [--prio alta|media|baja] [--tier alto|medio|bajo] [--effort bajo|medio|alto|max] [--deps c1,c2] [--scope ruta1,ruta2] [--nota "…"] [--flujo <id>]`
+- `nueva "título" --col <col> [--plan <id>] [--area <id>] [--fase <id>] [--prio alta|media|baja] [--tier alto|medio|bajo] [--effort bajo|medio|alto|max] [--modelos cli:modelo,…] [--deps c1,c2] [--scope ruta1,ruta2] [--nota "…"] [--flujo <id>]`
 - `mover <id> <col>` · `check <id> <n|texto> [off]` · `paso <id> "texto"` · `nota <id> "texto"` · `set <id> <campo> "valor"`
 - `decidir "decisión" [--por "motivo"] [--area <id>] [--ref <enlace|ruta>] [--tarjeta <id>]`
 - `plan "Nombre"`: crea un plan.
@@ -35,7 +35,7 @@ desde la raíz del proyecto.
   - `cooldown <cli:modelo> [min]` · `ready <cli:modelo>`: pausa o reactiva un runner.
   - `board [--limit N] [--grupo id]` · `post <info|contract|discovery|hold|unhold|error> "msg" [--tarjeta cN] [--grupo id]`
   - `hold [cN] "motivo" [--grupo id]` · `unhold [cN] [--grupo id]`: detiene o libera una tarjeta o todo el grupo.
-  - `swarm [--grupo id] [--plan <id>] [--max N] [--min-quota 15] [--test "cmd"] [--dry-run]`: lanza la ejecución paralela multi-CLI.
+  - `swarm [--grupo id] [--plan <id>] [--max N] [--min-quota 15] [--test "cmd"] [--dry-run] [--foreground]`: lanza la ejecución paralela multi-CLI en segundo plano y vuelve enseguida; sigue sola aunque quien la lanzó termine. Registro en `plan/data/logs/<grupo>/swarm.out`. `--foreground` la deja atada a la terminal.
   - `debug [--stats] [--errores] [--tarjeta cN] [--grupo id] [--limit N] [--limpiar]`: tiempos, cuellos de botella y errores.
 
 Fases, áreas, flujos y el nombre del proyecto se editan en `plan.json`: escribe a un `.tmp`, haz rename y
@@ -87,7 +87,12 @@ Trabajo nuevo: `nueva`, no lo hagas sin registrar. Dudas: `nota <id> "Duda: …"
   - `--effort bajo|medio|alto|max`: ajusta el nivel de razonamiento del modelo según la dificultad real de esa tarjeta (p. ej., un modelo de tier `alto` en una tarea directa puede ir con `--effort bajo` o `medio`; un problema complejo o de concurrencia con `--effort alto` o `max`).
   - `--deps c1,c2`: tarjetas previas obligatorias.
   - `--scope ruta1,ruta2`: archivos o carpetas que la tarjeta posee en exclusiva (Single Owner). Dos tarjetas con `scope` solapado no corren a la vez; las disjuntas corren en paralelo en git worktrees aislados y un integrador único las fusiona una por una.
+- **Reparto entre modelos:** dentro del nivel de la tarjeta, entre los modelos a menos de un 10% del mejor con cuota, la orquestación elige el del CLI con menos intérpretes corriendo (si empatan, el de más cuota), para repartir la carga entre cuentas. Si el nivel de la tarjeta no tiene modelos con cuota, sube al nivel superior; nunca baja.
+- **Modelos por tarjeta (opcional):** `--modelos cli:modelo,cli:modelo` en `nueva` o `set <id> modelos "…"` fija, en orden de preferencia, qué modelos deben hacer esa tarjeta. Se usa el primero con cuota; si ninguno tiene, vuelve al reparto por nivel. Úsalo cuando la tarea lo justifique (un modelo rápido para algo mecánico, el mejor para un contrato difícil); si no, déjalo vacío.
+- **Variantes de razonamiento:** si un CLI expone el mismo modelo con el razonamiento en el nombre (`…-low`, `…-high`), el ranking lo cuenta como un solo modelo y el `--effort` de la tarjeta elige la variante.
 - **Relevo en caliente por cuota (mismo tier):** si un agente se queda sin tokens/cuota a mitad de una tarjeta, el orquestador guarda su avance parcial en el worktree, pone ese runner en cooldown y cede automáticamente la misma tarjeta al siguiente CLI con cuota **dentro del mismo tier** (`alto` → otro `alto`, `medio` → otro `medio`, `bajo` → otro `bajo`).
+- **El compositor no espera a la ejecución:** tras lanzar `swarm` termina su turno. Cuando la ejecución acaba, el planner le escribe en su chat un resumen (integraciones, pausas, errores, CLIs sin cuota) para que revise y responda al usuario. No uses `sleep` ni consultes en bucle.
+- **Relevo del compositor por cuota:** si el compositor se queda sin cuota a mitad de un turno, el planner pasa la conversación al siguiente modelo con cuota (nivel `alto`, luego `medio`) con el historial reciente y lo que alcanzó a responder, y sigue (máximo 3 relevos seguidos).
 - **Bloqueos y contratos:** si falta una decisión o hay un bloqueo, usa `hold <id> "motivo"` y detente sin improvisar; publica contratos o hallazgos útiles para las siguientes olas con `post contract "…" --tarjeta <id>`.
 
 ## Esquema de plan.json
@@ -97,7 +102,7 @@ columns[{id,name}]          las 5 de arriba no se borran
 phases[{id,name,goal}]
 areas[{id,name,hue}]
 plans[{id,name}]
-cards[{id,col,plan,phase,area,priority,tier?,effort?,depends?,scope?,lease?,title,notes,checklist[{t,done}],files[{file,name,added}]}]
+cards[{id,col,plan,phase,area,priority,tier?,effort?,models?,depends?,scope?,lease?,title,notes,checklist[{t,done}],files[{file,name,added}]}]
 decisions[{id,text,why,area,ref,date}]
 flows[{id,title,area,description,source,updated,cards[cardId]}]
 ```

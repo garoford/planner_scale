@@ -906,18 +906,30 @@ async function rankFromLeaderboard({ altoPct = DEFAULT_ALTO_PCT, medioPct = DEFA
 
   for (const cli of d.clis || []) {
     if (cli.auth === false) continue;
+    // Las variantes de razonamiento de un mismo modelo cuentan como uno solo, con el puntaje de su mejor variante.
+    const best = new Map(); // modelo base -> { match, variants }
     for (const model of cli.models || []) {
-      const spec = `${cli.id}:${model}`;
       const match = matchModelToLeaderboard(cli.id, model, bySlug);
       if (!match) {
-        unmatched.push(spec);
+        unmatched.push(`${cli.id}:${model}`);
         continue;
       }
+      const base = baseModel(cli.id, model);
+      const cur = best.get(base);
+      if (!cur) best.set(base, { match, variants: [model] });
+      else {
+        cur.variants.push(model);
+        if (match.rawScore > cur.match.rawScore) cur.match = match;
+      }
+    }
+    for (const [base, { match, variants }] of best) {
+      const spec = `${cli.id}:${base}`;
       rankings[spec] = {
         score: match.score,
         matched: match.matched,
         slug: match.slug,
         native: match.native,
+        ...(variants.length > 1 || variants[0] !== base ? { variants } : {}),
       };
       const tier = match.rawScore >= altoMin ? "alto" : match.rawScore >= medioMin ? "medio" : "bajo";
       const q = quotaForSpec(d, spec);
@@ -975,6 +987,38 @@ async function rankFromLeaderboard({ altoPct = DEFAULT_ALTO_PCT, medioPct = DEFA
 }
 
 /* ---------- Clasificación manual o desde ranking ---------- */
+
+/* ---------- Variantes de razonamiento en el nombre del modelo (agy) ---------- */
+
+// agy expone cada modelo varias veces con el razonamiento en el nombre (gemini-4-neon-high, -low…).
+// El planner los trata como un solo modelo y elige la variante según el razonamiento de la tarjeta.
+const EFFORT_SUFFIX_RE = /-(low|medium|high|xhigh|max)$/i;
+const VARIANT_CLIS = new Set(["agy"]);
+const VARIANT_PREF = {
+  low: ["low", "medium", "high", "xhigh", "max"],
+  medium: ["medium", "high", "low", "xhigh", "max"],
+  high: ["high", "xhigh", "max", "medium", "low"],
+  max: ["xhigh", "max", "high", "medium", "low"],
+  "": ["medium", "high", "low", "xhigh", "max"],
+};
+
+function baseModel(cliId, model) {
+  return VARIANT_CLIS.has(cliId) ? String(model || "").replace(EFFORT_SUFFIX_RE, "") : String(model || "");
+}
+
+// Devuelve el nombre real que se le pasa al CLI: si `model` es un modelo base con variantes,
+// la variante que mejor encaja con el razonamiento pedido (low|medium|high|max).
+function resolveModel(cliObj, model, effEn = "") {
+  if (!cliObj || !VARIANT_CLIS.has(cliObj.id) || !model || model === "default") return model;
+  const list = cliObj.models || [];
+  const variants = list.filter((m) => m !== model && baseModel(cliObj.id, m) === model);
+  if (!variants.length) return model;
+  for (const suf of VARIANT_PREF[effEn] || VARIANT_PREF[""]) {
+    const v = variants.find((m) => m.toLowerCase().endsWith("-" + suf));
+    if (v) return v;
+  }
+  return list.includes(model) ? model : variants[0];
+}
 
 function parseSpec(spec) {
   const s = String(spec || "").trim();
@@ -1090,7 +1134,28 @@ function markRunResult(spec, { ok, durationMs }) {
   return writeRunners(d);
 }
 
-function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = false, inFlight = {}, minQuotaPct = null, hiveId = "" } = {}) {
+// Entre los modelos a menos de este % del mejor disponible del nivel, reparte por carga de CLI.
+const SPREAD_PCT = 10;
+
+function runnerEligible(d, cliMap, p, { excluded, threshold }) {
+  if (excluded.has(p.spec)) return false;
+  const cli = cliMap.get(p.cli);
+  if (!cli || cli.auth === false) return false;
+  const known = (cli.models || []).some((m) => m === p.model || baseModel(p.cli, m) === p.model);
+  if (!known && p.model !== "default") return false;
+  const st = d.state[p.spec];
+  if (st && st.status === "cooldown" && st.cooldownUntil && Date.parse(st.cooldownUntil) > Date.now()) return false;
+  const q = quotaForSpec(d, p.spec);
+  if (q && !q.payAsYouGo && q.remainingPct < threshold) return false;
+  return true;
+}
+
+// Elige a quién mandar una tarjeta.
+// 1. Si la tarjeta trae modelos preferidos (los elige el compositor), el primero de ellos con cuota.
+// 2. Si no, en su nivel (y si no hay nadie con cuota, en los superiores; nunca en uno inferior):
+//    entre los modelos a menos de SPREAD_PCT % del mejor con cuota, el del CLI con menos intérpretes
+//    corriendo; si empatan, el de más cuota; si sigue el empate, el mejor del ranking.
+function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = false, inFlight = {}, minQuotaPct = null, hiveId = "", prefer = [], spread = true } = {}) {
   const d = readRunners();
   if (expireCooldowns(d)) writeRunners(d);
   const cliMap = new Map(d.clis.map((c) => [c.id, c]));
@@ -1098,39 +1163,72 @@ function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = 
   const exclClis = new Set(excludeClis.filter(Boolean));
   const threshold = minQuotaPct != null ? Number(minQuotaPct) : (d.minQuotaPct ?? DEFAULT_MIN_QUOTA_PCT);
   const tiers = getTiersForGroup(d, hiveId);
+  const tierOf = (spec) => TIERS.find((t) => (tiers[t] || []).includes(spec)) || "";
+  const cliLoad = (cliId) => Object.entries(inFlight).reduce((n, [spec, k]) => n + (parseSpec(spec).cli === cliId ? k : 0), 0);
+  const quotaPct = (spec) => { const q = quotaForSpec(d, spec); return !q ? 50 : q.payAsYouGo ? 100 : q.remainingPct; };
+  const result = (p, t, extra = {}) => ({ ...p, tier: t, cliObj: cliMap.get(p.cli), quota: quotaForSpec(d, p.spec), ranking: d.rankings?.[p.spec] || null, ...extra });
+  const opts = { excluded, threshold };
+  // Si algún CLI se quedó sin cuota a mitad de esta tarjeta, prioriza otro CLI.
+  const avoidExhausted = (list) => { const other = exclClis.size ? list.filter((p) => !exclClis.has(p.cli)) : list; return other.length ? other : list; };
+
+  const preferred = avoidExhausted(prefer.map((raw) => parseSpec(raw)).filter((p) => runnerEligible(d, cliMap, p, opts)));
+  if (preferred.length) return result(preferred[0], tierOf(preferred[0].spec) || tier, { preferred: true });
+
   const order = allowFallbackTier
     ? (tier === "bajo" ? ["bajo", "medio", "alto"] : tier === "medio" ? ["medio", "alto"] : ["alto"])
     : [tier];
-
   for (const t of order) {
-    // El orden del array tiers[t] es el ranking estricto de prioridad (#1, #2, #3…).
-    // Siempre usa el modelo mejor posicionado con cuota disponible y salta al siguiente
-    // dentro del mismo tier únicamente cuando se agota su cuota o entra en cooldown.
-    const eligible = (tiers[t] || [])
-      .map((raw) => parseSpec(raw))
-      .filter((p) => {
-        if (excluded.has(p.spec)) return false;
-        const cli = cliMap.get(p.cli);
-        if (!cli || cli.auth === false) return false;
-        const st = d.state[p.spec];
-        if (st && st.status === "cooldown" && st.cooldownUntil && Date.parse(st.cooldownUntil) > Date.now()) return false;
-        const q = quotaForSpec(d, p.spec);
-        if (q && !q.payAsYouGo && q.remainingPct < threshold) return false;
-        return true;
-      });
-    // Si algún CLI se quedó sin cuota a mitad de esta tarjeta, prioriza otro CLI manteniendo el orden del ranking
-    const preferOtherCli = exclClis.size ? eligible.filter((p) => !exclClis.has(p.cli)) : eligible;
-    const pool = preferOtherCli.length ? preferOtherCli : eligible;
-    if (pool.length) {
-      const pick = pool[0];
-      const q = quotaForSpec(d, pick.spec);
-      return { ...pick, tier: t, cliObj: cliMap.get(pick.cli), quota: q, ranking: d.rankings?.[pick.spec] || null };
-    }
+    // tiers[t] ya viene ordenado por ranking (#1, #2, #3…).
+    const pool = avoidExhausted((tiers[t] || []).map((raw) => parseSpec(raw)).filter((p) => runnerEligible(d, cliMap, p, opts)));
+    if (!pool.length) continue;
+    if (!spread || pool.length === 1) return result(pool[0], t);
+    const score = (p) => d.rankings?.[p.spec]?.score;
+    const top = score(pool[0]);
+    const near = typeof top === "number"
+      ? pool.filter((p, i) => i === 0 || (typeof score(p) === "number" && score(p) >= top * (1 - SPREAD_PCT / 100)))
+      : pool.slice(0, 3);
+    const ranked = near.map((p, i) => ({ p, i, load: cliLoad(p.cli), q: quotaPct(p.spec) }))
+      .sort((a, b) => a.load - b.load || b.q - a.q || a.i - b.i);
+    return result(ranked[0].p, t);
   }
   return null;
 }
 
+// Resumen del pool para que el compositor elija modelos por tarjeta: puntaje, cuota y velocidad real.
+function poolSummary({ hiveId = "", perTier = 8 } = {}) {
+  const d = readRunners();
+  const tiers = getTiersForGroup(d, hiveId);
+  const cliMap = new Map(d.clis.map((c) => [c.id, c]));
+  const threshold = d.minQuotaPct ?? DEFAULT_MIN_QUOTA_PCT;
+  const opts = { excluded: new Set(), threshold };
+  const lines = [];
+  for (const t of TIERS) {
+    const rows = (tiers[t] || []).map((raw) => parseSpec(raw)).filter((p) => runnerEligible(d, cliMap, p, opts)).slice(0, perTier).map((p) => {
+      const r = d.rankings?.[p.spec];
+      const q = quotaForSpec(d, p.spec);
+      const st = d.state?.[p.spec];
+      const bits = [
+        typeof r?.score === "number" ? `puntaje ${r.score}` : "",
+        q ? (q.payAsYouGo ? "cuota de pago" : `cuota ${q.remainingPct}%`) : "",
+        st?.runs ? `${st.runs} usos${st.lastDurationMs ? `, última ${Math.round(st.lastDurationMs / 60000)} min` : ""}` : "",
+        r?.variants ? "razonamiento según la tarjeta" : "",
+      ].filter(Boolean).join(", ");
+      return `${p.spec} (${bits})`;
+    });
+    if (rows.length) lines.push(`${t}: ${rows.join(" · ")}`);
+  }
+  return lines.join("\n");
+}
+
 /* ---------- Adaptador headless por CLI (con nivel de razonamiento configurable) ---------- */
+
+// El worktree no basta: pnpm escribe en su store global y el intérprete en plan/data (tablero).
+function codexWritableRoots() {
+  const home = process.env.HOME || "";
+  const roots = [path.join(__dirname, "data")];
+  if (home) roots.push(path.join(home, ".local/share/pnpm"), path.join(home, ".cache/pnpm"), path.join(home, ".cache/ms-playwright"));
+  return roots;
+}
 
 function buildCommand(cliObj, model, prompt, { effort = "" } = {}) {
   const m = model && model !== "default" ? model : "";
@@ -1159,6 +1257,8 @@ function buildCommand(cliObj, model, prompt, { effort = "" } = {}) {
         bin,
         args: [
           "exec", "--sandbox", "workspace-write", "--ephemeral",
+          "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(codexWritableRoots())}`,
+          "-c", "sandbox_workspace_write.network_access=true",
           ...(m ? ["-m", m] : []),
           ...(effEn ? ["-c", `model_reasoning_effort="${effEn === "max" ? "high" : effEn}"`] : []),
           prompt,
@@ -1184,8 +1284,9 @@ function buildCommand(cliObj, model, prompt, { effort = "" } = {}) {
         bin,
         args: [
           "-p", prompt,
-          ...(m ? ["--model", m] : []),
-          ...(effEn ? ["--effort", effEn] : []),
+          ...(m ? ["--model", resolveModel(cliObj, m, effEn)] : []),
+          // Si el modelo ya trae el esfuerzo en el nombre (p. ej. gemini-4-neon-xhigh), agy rechaza --effort.
+          ...(effEn && !EFFORT_SUFFIX_RE.test(resolveModel(cliObj, m, effEn)) ? ["--effort", effEn] : []),
           "--dangerously-skip-permissions",
         ],
       };
@@ -1323,6 +1424,7 @@ module.exports = {
   fetchLeaderboard, rankFromLeaderboard, isNativeCliForModel, matchModelToLeaderboard,
   readRunners, writeRunners, getTiersForGroup, isClassifiedForGroup, initGroupTiers, deleteGroupTiers,
   parseSpec, setTier, setAllTiers,
-  isQuotaError, parseCooldownMs, markCooldown, markReady, markRunResult, pickRunner,
+  isQuotaError, parseCooldownMs, markCooldown, markReady, markRunResult, pickRunner, poolSummary,
+  baseModel, resolveModel,
   buildCommand, formatSummary,
 };

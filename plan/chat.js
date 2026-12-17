@@ -173,6 +173,7 @@ function addAgent(d, { name = "", role = "consult", cli = "", model = "", effort
   if (role === "brain") {
     agent.hiveId = hiveKey(agent);
     agent.config = normGroupConfig(config);
+    agent.noticeTs = now;
     runners.initGroupTiers(agent.hiveId);
   }
   d.agents.push(agent);
@@ -198,6 +199,7 @@ function updateAgent(id, patch = {}) {
     if (patch.role === "brain") {
       a.hiveId ||= hiveKey(a);
       a.config = normGroupConfig(a.config);
+      a.noticeTs ||= new Date().toISOString();
       runners.initGroupTiers(a.hiveId);
     }
     a.role = patch.role;
@@ -274,10 +276,11 @@ function buildPromptForAgent(agent, userText, files, agents) {
   const parts = [];
   // Si no hay sesión nativa previa pero ya hay historial, inyectamos los últimos 6 mensajes
   if (!agent.cliSessionId && agent.messages.length > 2) {
-    const prev = agent.messages.slice(-8, -2);
+    const prev = agent.messages.slice(agent.role === "brain" ? -14 : -8, -2);
     parts.push("Contexto reciente de esta conversación:");
     for (const m of prev) {
-      parts.push(`[${m.role === "user" ? "Usuario" : "Asistente"}]: ${String(m.text || "").slice(0, 1200)}`);
+      const who = m.role === "system" ? "Planner" : m.role === "user" ? (m.from === "planner" ? "Planner" : "Usuario") : `Asistente${m.runner ? " (" + m.runner + ")" : ""}`;
+      parts.push(`[${who}]: ${String(m.text || m.error || "").slice(0, 1500)}`);
     }
     parts.push("");
   }
@@ -293,6 +296,13 @@ function buildPromptForAgent(agent, userText, files, agents) {
       `Configuración actual del grupo: paralelo=${cfg.maxParallel}${cfg.plan ? `, plan=${cfg.plan}` : ""}${cfg.testCmd ? `, prueba="${cfg.testCmd}"` : ""}.`,
       `Regla de confirmación: antes de lanzar la ejecución paralela, informa claramente al usuario cuántos intérpretes paralelos (--max N) usarás y qué tarjetas/niveles ejecutará cada uno, y espera su confirmación.`,
       `Cuando el usuario confirme, ejecuta: node plan/cli.js swarm --grupo ${agent.hiveId} --max ${cfg.maxParallel}${cfg.plan ? " --plan " + cfg.plan : ""}${cfg.testCmd ? ' --test "' + cfg.testCmd + '"' : ""} (ajusta --max o --card si el usuario pide cambios).`,
+      "Ese comando deja la ejecución corriendo en segundo plano y vuelve enseguida. No la esperes (nada de sleep ni de consultar en bucle): cuenta al usuario qué lanzaste y termina tu turno. Cuando la ejecución termine, el planner te escribirá en este chat con el resumen para que revises, integres y respondas.",
+      "Elección de modelo por tarjeta: el orquestador reparte solo según el nivel (`--tier`), pero tú puedes fijar qué modelos prefieres para una tarjeta concreta, en orden: " +
+        "`node plan/cli.js set <cN> modelos \"cli:modelo,cli:modelo\"` (vacío = automático). Usa el primero con cuota; si ninguno tiene, vuelve al reparto por nivel. " +
+        "Elige según la tarea: los de mejor puntaje para arquitectura, contratos, seguridad o bugs difíciles; los rápidos y con mucha cuota para tareas mecánicas o que siguen un patrón ya hecho; " +
+        "reparte las tarjetas paralelas entre CLIs distintos para no agotar una sola cuenta; ajusta `--effort` a la dificultad real (en modelos con variantes, el razonamiento elige la variante). " +
+        "Si no hay una razón clara, no fijes modelos y deja que reparta el orquestador.",
+      "Pool disponible ahora (solo modelos con cuota, por nivel y en orden de ranking):\n" + (runners.poolSummary({ hiveId: agent.hiveId }) || "(sin modelos con cuota; ejecuta node plan/cli.js quota)"),
       "Tus intérpretes activos: " + JSON.stringify(workers),
       "Tablero compartido del grupo: " + JSON.stringify(readBoard({ limit: 6, hiveId: agent.hiveId })).slice(-3000));
   } else {
@@ -324,7 +334,7 @@ function buildPromptForAgent(agent, userText, files, agents) {
   return parts.join("\n");
 }
 
-function sendMessage(id, { text = "", files = [] } = {}) {
+function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = {}) {
   const d = readChats();
   const agent = d.agents.find((x) => x.id === id);
   if (!agent) throw new Error(`Agente "${id}" no existe`);
@@ -345,6 +355,7 @@ function sendMessage(id, { text = "", files = [] } = {}) {
     ts: now,
     text: cleanText,
     ...(cleanFiles.length ? { files: cleanFiles } : {}),
+    ...(from === "planner" ? { from: "planner" } : {}),
   };
   const asstMsg = {
     id: "m" + Date.now().toString(36) + "a",
@@ -354,10 +365,11 @@ function sendMessage(id, { text = "", files = [] } = {}) {
     thinking: "",
     tools: [],
     streaming: true,
+    runner: `${agent.cli}:${agent.model}`,
   };
   agent.messages.push(userMsg, asstMsg);
   // Las peticiones simples se resuelven en una sola escritura y sin gastar un turno.
-  const request = agent.role === "consult" && !cleanFiles.length &&
+  const request = agent.role === "consult" && !from && !cleanFiles.length &&
     cleanText.match(/^(?:por favor,?\s+)?(?:crea|crear|créame|creame) (?:una? |el |la )?(?:grupo(?: de orquestaci[oó]n)?|orquestaci[oó]n|colmena|compositor|cerebro|cabeza)(?: (?:llamad[oa]|de nombre) ["«]?([^"»]+?)["»]?)?(?: con ([a-z0-9_-]+:[^\s]+?))?[.!]?$/i);
   if (request) {
     const created = addAgent(d, { role: "brain", name: request[1], ...(request[2] ? runners.parseSpec(request[2]) : {}) });
@@ -517,12 +529,118 @@ function sendMessage(id, { text = "", files = [] } = {}) {
     }
     emitEvent(id, { type: "turn_done", messageId: asstMsg.id, ok, aborted, ms, error: rawErr });
     notifyChange();
+    if (isQuota && a?.role === "brain") {
+      try { relayBrain(id, { spec: `${agent.cli}:${agent.model}`, partial: textAcc, relayDepth }); } catch (err) {
+        logDebug({ src: "chat", op: "brain_relay", ok: false, error: err.message, meta: { agentId: id } });
+      }
+    } else {
+      setTimeout(flushNotices, 400);
+    }
   };
 
   child.on("close", (code) => finish(code ?? 0));
   child.on("error", (err) => finish(1, err.message));
 
   return { agentId: id, userMsg, assistantMsgId: asstMsg.id };
+}
+
+/* ---------- Relevo del compositor por cuota ---------- */
+
+const MAX_RELAYS = 3;
+
+// El compositor se quedó sin cuota: pasa la conversación al siguiente modelo con cuota
+// (primero del nivel alto, luego medio), con el historial como contexto, y continúa.
+function relayBrain(id, { spec, partial = "", relayDepth = 0 }) {
+  const d = readChats();
+  const a = d.agents.find((x) => x.id === id);
+  if (!a) return;
+  const now = new Date().toISOString();
+  const opts = { exclude: [spec], excludeClis: [runners.parseSpec(spec).cli], hiveId: a.hiveId };
+  const pick = relayDepth < MAX_RELAYS ? (runners.pickRunner("alto", opts) || runners.pickRunner("medio", opts)) : null;
+  if (!pick) {
+    a.messages.push({ id: "m" + Date.now().toString(36) + "s", role: "system", kind: "relay", ts: now,
+      text: relayDepth >= MAX_RELAYS
+        ? `${spec} se quedó sin cuota y ya hubo ${MAX_RELAYS} relevos seguidos. Elige otro modelo o espera a que vuelva la cuota.`
+        : `${spec} se quedó sin cuota y no hay otro modelo con cuota para relevarlo. Escribe cuando vuelva la cuota o elige otro modelo.` });
+    writeChats(d);
+    notifyChange();
+    logDebug({ src: "chat", op: "brain_relay", ok: false, error: "sin relevo", meta: { agentId: id, from: spec } });
+    return;
+  }
+  const lastUser = a.messages.findLast((m) => m.role === "user");
+  a.cli = pick.cli;
+  a.model = pick.model;
+  a.cliSessionId = "";
+  a.messages.push({ id: "m" + Date.now().toString(36) + "s", role: "system", kind: "relay", ts: now,
+    text: `${spec} se quedó sin cuota. Sigue ${pick.spec}.` });
+  a.updatedAt = now;
+  writeChats(d);
+  notifyChange();
+  logDebug({ src: "chat", op: "brain_relay", ok: true, meta: { agentId: id, from: spec, to: pick.spec, depth: relayDepth + 1 } });
+  const text = [
+    `Relevo de compositor: ${spec} se quedó sin cuota a mitad de su turno y tú (${pick.spec}) lo sustituyes en este grupo.`,
+    lastUser?.text ? `Lo último que se le pidió: «${String(lastUser.text).slice(0, 1500)}»` : "",
+    partial.trim() ? `Lo que alcanzó a responder antes de cortarse:\n${partial.trim().slice(-2500)}` : "No alcanzó a responder nada.",
+    `Revisa el estado real antes de seguir (node plan/cli.js, node plan/cli.js board --grupo ${a.hiveId}) y continúa desde donde se quedó; no repitas lo que ya esté hecho.`,
+  ].filter(Boolean).join("\n\n");
+  sendMessage(id, { text, from: "planner", relayDepth: relayDepth + 1 });
+}
+
+/* ---------- Avisos del planner al compositor (fin de la orquestación) ---------- */
+
+const pendingNotices = new Map(); // agentId -> { text, ts }
+
+// Busca en el muro orquestaciones terminadas que el compositor de cada grupo aún no conoce.
+function checkNotices() {
+  const d = readChats();
+  let changed = false;
+  for (const a of d.agents) {
+    if (a.role !== "brain") continue;
+    if (!a.noticeTs) { a.noticeTs = new Date().toISOString(); changed = true; continue; }
+    if (pendingNotices.has(a.id)) continue;
+    const entries = readBoard({ limit: 600, hiveId: a.hiveId }).filter((e) => e.ts > a.noticeTs);
+    const fin = entries.filter((e) => e.agent === "swarm" && /^Orquestación finalizada/.test(e.msg || "")).at(-1);
+    if (!fin) continue;
+    // Una ejecución que no lanzó nada ya la vio quien la arrancó: no hace falta despertar al compositor.
+    if (/\(0 completadas, 0 integradas, 0 fallidas/.test(fin.msg)) {
+      const d2 = readChats(); const a2 = d2.agents.find((x) => x.id === a.id);
+      if (a2) { a2.noticeTs = fin.ts; writeChats(d2); }
+      continue;
+    }
+    let from = 0;
+    entries.forEach((e, i) => { if (e.ts <= fin.ts && e.agent === "swarm" && /^Orquestación iniciada/.test(e.msg || "")) from = i; });
+    const during = entries.slice(from).filter((e) => e.ts <= fin.ts);
+    const pick = (k) => during.filter((e) => e.kind === k);
+    const line = (e) => `- ${e.card ? "[" + e.card + "] " : ""}${e.runner ? e.runner + ": " : ""}${String(e.msg).slice(0, 300)}`;
+    const holds = pick("hold"), errors = pick("error"), merges = pick("merge");
+    const quota = [...new Set(pick("quota").map((e) => e.runner).filter(Boolean))];
+    const text = [
+      `La orquestación de este grupo terminó: ${fin.msg.replace(/^Orquestación finalizada\s*\(?/, "").replace(/\)\s*$/, "")}.`,
+      merges.length ? `Integraciones:\n${merges.slice(-12).map(line).join("\n")}` : "",
+      holds.length ? `Pausas (hold) que esperan decisión:\n${holds.slice(-8).map(line).join("\n")}` : "",
+      errors.length ? `Errores:\n${errors.slice(-8).map(line).join("\n")}` : "",
+      quota.length ? `Se quedaron sin cuota: ${quota.join(", ")}.` : "",
+      `Revisa el resultado (node plan/cli.js, node plan/cli.js board --grupo ${a.hiveId}), corrige o relanza lo que falte y cuéntale al usuario cómo quedó.`,
+    ].filter(Boolean).join("\n\n");
+    pendingNotices.set(a.id, { text, ts: fin.ts });
+  }
+  if (changed) writeChats(d);
+  flushNotices();
+}
+
+// Entrega los avisos pendientes a los compositores que no están respondiendo.
+function flushNotices() {
+  for (const [id, n] of pendingNotices) {
+    if (activeRuns.has(id)) continue;
+    pendingNotices.delete(id);
+    const d = readChats();
+    const a = d.agents.find((x) => x.id === id);
+    if (!a) continue;
+    a.noticeTs = n.ts;
+    writeChats(d);
+    try { sendMessage(id, { text: n.text, from: "planner" }); }
+    catch (err) { logDebug({ src: "chat", op: "brain_notice", ok: false, error: err.message, meta: { agentId: id } }); }
+  }
 }
 
 function saveChatFile(origName, buf) {
@@ -540,6 +658,6 @@ function saveChatFile(origName, buf) {
 module.exports = {
   CHATS_FILE, CHAT_FILES_DIR, CHAT_FILE_TYPES, MAX_CHAT_FILE,
   readChats, createAgent, updateAgent, deleteAgent,
-  sendMessage, stopTurn, saveChatFile,
+  sendMessage, stopTurn, saveChatFile, checkNotices,
   subscribe, onChange,
 };

@@ -55,8 +55,9 @@ function buildChatCommand(cliObj, model, prompt, { effort = "", sessionId = "" }
         args: [
           "-p", prompt,
           "--output-format", "stream-json",
-          ...(m ? ["--model", m] : []),
-          ...(effEn ? ["--effort", effEn] : []),
+          ...(m ? ["--model", require("./runners").resolveModel(cliObj, m, effEn)] : []),
+          // agy rechaza --effort si el modelo ya lo trae en el nombre (gemini-4-neon-high…).
+          ...(effEn && !/-(?:low|medium|high|xhigh|max)$/i.test(require("./runners").resolveModel(cliObj, m, effEn)) ? ["--effort", effEn] : []),
           ...(sid ? ["--resume", sid] : []),
           "--dangerously-skip-permissions",
         ],

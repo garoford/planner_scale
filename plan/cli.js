@@ -10,12 +10,12 @@
 //   node plan/cli.js paso <id> "texto"   añade un paso al checklist
 //   node plan/cli.js nota <id> "texto"   añade una línea a las notas (tarjeta, flujo o decisión)
 //   node plan/cli.js nueva "título" --col <listo|definir|ideas…> [--area back] [--fase f1] [--prio alta]
-//        [--tier alto|medio|bajo] [--deps c1,c2] [--scope src/a/**,src/b/**] [--nota "…"] [--flujo fl1] [--plan pagos]
+//        [--tier alto|medio|bajo] [--effort bajo|medio|alto|max] [--modelos cli:modelo,…] [--deps c1,c2] [--scope src/a/**,src/b/**] [--nota "…"] [--flujo fl1] [--plan pagos]
 //   node plan/cli.js decidir "decisión" [--por "motivo"] [--area id] [--ref enlace|ruta] [--tarjeta c7]
 //   node plan/cli.js adjuntar <id> "ruta" ["ruta"…]   adjunta capturas o PDF a una tarjeta
 //   node plan/cli.js limpiar             borra los adjuntos que ya no usa ninguna tarjeta
 //   node plan/cli.js validar             comprueba el plan (referencias, columnas, dependencias, ciclos…)
-//   node plan/cli.js set <id> <campo> "valor"   cambia un campo (title, area, phase, priority, tier, depends, scope…)
+//   node plan/cli.js set <id> <campo> "valor"   cambia un campo (title, area, phase, priority, tier, effort, modelos, depends, scope…)
 //
 // Orquestación (grupos, ejecución paralela, tablero compartido y runners):
 //   node plan/cli.js orquestacion "Nombre" [cli:modelo] [--plan id] [--max N] [--test "cmd"] [--resumen "…"]   crea un grupo con su compositor y configuración
@@ -76,6 +76,12 @@ const orphans = (S) => {
 };
 
 const today = () => new Date().toISOString().slice(0, 10);
+const SPEC_RE = /^[a-z0-9_-]+:[^\s,]+$/i;
+const parseModels = (v) => {
+  const list = String(v || "").split(",").map((x) => x.trim()).filter(Boolean);
+  for (const m of list) if (!SPEC_RE.test(m)) die(`modelo "${m}" inválido: usa cli:modelo (mira node plan/cli.js runners)`);
+  return list;
+};
 const die = (m) => { const e = new Error(m); e._cli = true; throw e; };
 const norm = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "");
 const findIn = (arr, q) => arr.find((x) => x.id === q) || arr.find((x) => norm(x.name).startsWith(norm(q)));
@@ -98,6 +104,7 @@ function problems(S) {
     if (!["alta", "media", "baja"].includes(c.priority)) out.push(`${c.id}: prioridad "${c.priority}" inválida`);
     if (c.tier && !TIERS.includes(c.tier)) out.push(`${c.id}: tier "${c.tier}" inválido (usa alto, medio o bajo)`);
     if (c.effort && !EFFORTS.includes(c.effort)) out.push(`${c.id}: effort "${c.effort}" inválido (usa bajo, medio, alto o max)`);
+    if (c.models && (!Array.isArray(c.models) || c.models.some((m) => !SPEC_RE.test(m)))) out.push(`${c.id}: models debe ser una lista de cli:modelo`);
     if (c.depends && !Array.isArray(c.depends)) out.push(`${c.id}: depends debe ser una lista de ids`);
     else for (const dep of c.depends || []) {
       if (dep === c.id) out.push(`${c.id}: no puede depender de sí misma`);
@@ -138,6 +145,7 @@ const cardLine = (S, c) => {
     phaseName(S, c.phase),
     c.tier ? "tier " + c.tier : "",
     c.effort ? "raz. " + c.effort : "",
+    (c.models || []).length ? "modelos " + c.models.join(",") : "",
     c.priority !== "media" ? c.priority : "",
     (c.depends || []).length ? "dep " + c.depends.join(",") : "",
     (c.scope || []).length ? "scope " + c.scope.join(",") : "",
@@ -324,8 +332,43 @@ async function handleSwarmCommands() {
     return true;
   }
   if (cmd === "swarm") {
-    const { runCli } = require("./swarm");
-    await runCli(args);
+    // Por defecto la ejecución va en segundo plano y separada de quien la lanza: si el compositor
+    // se cae (cuota, reinicio), los intérpretes siguen. --foreground la deja atada a esta terminal.
+    const fg = args.includes("--foreground") || args.includes("--dry-run") || args.includes("--help") || args.includes("-h");
+    if (fg) {
+      const { runCli } = require("./swarm");
+      await runCli(args.filter((a) => a !== "--foreground"));
+      return true;
+    }
+    const { readSwarmState, LOGS_DIR } = require("./store");
+    const { spawn } = require("child_process");
+    if (readSwarmState().running) die("ya hay una ejecución activa en el proyecto (node plan/cli.js board para seguirla).");
+    const gi = args.indexOf("--grupo");
+    const hiveId = (gi >= 0 ? args[gi + 1] : "") || process.env.PLANNER_HIVE || "";
+    if (hiveId && !/^[\w-]+$/.test(hiveId)) die("grupo inválido.");
+    const swArgs = [path.join(__dirname, "swarm.js"), ...args, ...(gi < 0 && hiveId ? ["--grupo", hiveId] : [])];
+    const outDir = path.join(LOGS_DIR, hiveId);
+    fs.mkdirSync(outDir, { recursive: true });
+    const outFile = path.join(outDir, "swarm.out");
+    const out = fs.openSync(outFile, "a");
+    fs.writeSync(out, `\n=== ${new Date().toISOString()} · node plan/cli.js swarm ${args.join(" ")} ===\n`);
+    const child = spawn(process.execPath, swArgs, { cwd: path.resolve(__dirname, ".."), detached: true, stdio: ["ignore", out, out] });
+    child.unref();
+    // Espera a que arranque de verdad o a que falle al validar (sin tarjetas, sin clasificar…).
+    let exited = null;
+    child.on("exit", (code) => { exited = code; });
+    const t0 = Date.now();
+    while (Date.now() - t0 < 15000 && exited === null && !readSwarmState().running) await new Promise((r) => setTimeout(r, 300));
+    const rel = path.relative(process.cwd(), outFile);
+    if (exited !== null && !readSwarmState().running) {
+      const runLog = fs.readFileSync(outFile, "utf8");
+      console.log(runLog.slice(runLog.lastIndexOf("\n=== ")).split("\n").slice(2, 27).join("\n").trim());
+      if (exited === 0) { console.log("✓ Terminó enseguida: no había tarjetas listas para lanzar."); return true; }
+      die(`la ejecución terminó al arrancar (código ${exited}). Registro: ${rel}`);
+    }
+    console.log(`✓ Orquestación en segundo plano${hiveId ? " (" + hiveId + ")" : ""} · pid ${child.pid}`);
+    console.log(`  Sigue sola aunque esta sesión termine. Registro: ${rel} · muro: node plan/cli.js board${hiveId ? " --grupo " + hiveId : ""}`);
+    console.log("  No esperes ni consultes en bucle: al terminar, el planner avisa al compositor del grupo en su chat.");
     return true;
   }
   if (cmd === "debug") {
@@ -488,7 +531,7 @@ function writeAndWarn(S) {
       }
       case "nueva": {
         const c0 = flag("col"), a = flag("area"), fa = flag("fase"), pr = flag("prio"), no = flag("nota"), fl = flag("flujo"), pl = flag("plan");
-        const ti = flag("tier"), ef = flag("effort"), dp = flag("deps"), sc = flag("scope");
+        const ti = flag("tier"), ef = flag("effort"), dp = flag("deps"), sc = flag("scope"), mo = flag("modelos");
         const title = args[0] || die('falta título: nueva "título" --col <columna>');
         if (!c0) die("--col es obligatorio. «listo» = ya decidido · «definir» = espera decisión del usuario (con --nota \"Falta decidir: …\") · «ideas» = sin compromiso.");
         if (col(S, c0).id === "definir" && !/^Falta decidir:/.test(no || "")) die('En «definir» la nota debe empezar por «Falta decidir: …». Si ya está decidido, usa --col listo.');
@@ -512,6 +555,7 @@ function writeAndWarn(S) {
           checklist: [],
           ...(ti ? { tier: ti } : {}),
           ...(effNorm ? { effort: effNorm } : {}),
+          ...(mo && parseModels(mo).length ? { models: parseModels(mo) } : {}),
           ...(deps.length ? { depends: deps } : {}),
           ...(scope.length ? { scope } : {}),
         };
@@ -573,6 +617,12 @@ function writeAndWarn(S) {
           if (v && !eff) die(`effort "${v}" inválido (usa: bajo, medio, alto, max o "")`);
           if (eff) x.effort = eff; else delete x.effort;
           writeAndWarn(S); console.log(`✓ ${x.id}.effort = ${x.effort || "(automático)"}`);
+          break;
+        }
+        if (kind === "card" && (k === "modelos" || k === "models")) {
+          const list = parseModels(v);
+          if (list.length) x.models = list; else delete x.models;
+          writeAndWarn(S); console.log(`✓ ${x.id}.modelos = ${list.length ? list.join(", ") : "(automático según nivel)"}`);
           break;
         }
         if (kind === "card" && (k === "depends" || k === "deps")) {

@@ -279,12 +279,13 @@ async function runSwarm(opts = {}) {
     const inFlight = {};
     for (const c of ready.slice(0, maxParallel)) {
       const tier = c.tier || "medio";
-      const pick = runners.pickRunner(tier, { allowFallbackTier: false, inFlight, minQuotaPct, hiveId });
+      const pick = runners.pickRunner(tier, { allowFallbackTier: true, inFlight, minQuotaPct, hiveId, prefer: c.models || [] });
       if (pick) inFlight[pick.spec] = (inFlight[pick.spec] || 0) + 1;
       const qStr = pick?.quota ? ` (${pick.quota.remainingPct}% cuota)` : "";
       const scStr = pick?.ranking ? ` [${pick.ranking.score}]` : "";
       const efStr = c.effort ? ` · raz. ${c.effort}` : "";
-      log(`  - [${c.id}] ${c.title} · tier ${tier}${efStr} → ${pick ? pick.spec + scStr + qStr : "SIN RUNNER CON CUOTA EN TIER " + tier} · scope: ${(c.scope || []).join(", ") || "exclusivo"}`);
+      const why = !pick ? "" : pick.preferred ? " (elegido por el compositor)" : pick.tier !== tier ? ` (sube a ${pick.tier}: su nivel no tiene cuota)` : "";
+      log(`  - [${c.id}] ${c.title} · tier ${tier}${efStr} → ${pick ? pick.spec + scStr + qStr + why : "SIN RUNNER CON CUOTA EN TIER " + tier + " NI SUPERIORES"} · scope: ${(c.scope || []).join(", ") || "exclusivo"}`);
     }
     return { ok: true, ready };
   }
@@ -648,7 +649,7 @@ async function runSwarm(opts = {}) {
         });
         await cleanupWorktree(repoRoot, wtPath, branch, true);
         handoffByCard.delete(card.id);
-        const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried], minQuotaPct, allowFallbackTier: false, hiveId });
+        const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried], minQuotaPct, allowFallbackTier: true, hiveId, prefer: card.models || [] });
         if (alt && tried.size < 2) {
           stats.retried++;
           log(`↻ [${card.id}] falló en ${runner.spec} (${why}); reintentando con ${alt.spec}`);
@@ -696,9 +697,9 @@ async function runSwarm(opts = {}) {
         const tier = c.tier || "medio";
         const exclude = [...(triedByCard.get(c.id) || [])];
         const excludeClis = [...(exhaustedClisByCard.get(c.id) || [])];
-        const pick = runners.pickRunner(tier, { exclude, excludeClis, inFlight, minQuotaPct, allowFallbackTier: false, hiveId });
+        const pick = runners.pickRunner(tier, { exclude, excludeClis, inFlight, minQuotaPct, allowFallbackTier: true, hiveId, prefer: c.models || [] });
         if (!pick) {
-          appendBoard({ kind: "quota", card: c.id, hiveId, msg: `Sin runners con cuota suficiente en el tier "${tier}" (en cooldown o < ${minQuotaPct ?? rData.minQuotaPct}%)` });
+          appendBoard({ kind: "quota", card: c.id, hiveId, msg: `Sin runners con cuota suficiente en el tier "${tier}" ni en los superiores (en cooldown o < ${minQuotaPct ?? rData.minQuotaPct}%)` });
           continue;
         }
         inFlight[pick.spec] = (inFlight[pick.spec] || 0) + 1;

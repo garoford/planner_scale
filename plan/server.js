@@ -69,6 +69,11 @@ fs.watch(DATA_DIR, (_, file) => {
   }
 });
 chat.onChange(() => { clearTimeout(watchSwarmT); watchSwarmT = setTimeout(broadcastSwarm, 60); });
+// Cuando una orquestación termina, el muro lo registra y el compositor del grupo recibe el resumen.
+let noticeT = null;
+const scheduleNotices = () => { clearTimeout(noticeT); noticeT = setTimeout(() => { try { chat.checkNotices(); } catch {} }, 1500); };
+fs.watch(DATA_DIR, (_, file) => { if (!file || String(file).startsWith("board.jsonl")) scheduleNotices(); });
+scheduleNotices();
 setInterval(() => { for (const res of clients) res.write(": ping\n\n"); }, 25000);
 
 const MAX_LOG_TAIL = 256 * 1024;
@@ -346,7 +351,11 @@ http
         if (opts.timeoutMin) args.push("--timeout", String(opts.timeoutMin));
         if (opts.testCmd) args.push("--test", String(opts.testCmd));
         if (opts.allowUnscoped) args.push("--allow-unscoped");
-        const child = spawn(process.execPath, args, { cwd: path.resolve(ROOT, ".."), detached: true, stdio: "ignore" });
+        const outDir = path.join(LOGS_DIR, hiveId);
+        fs.mkdirSync(outDir, { recursive: true });
+        const out = fs.openSync(path.join(outDir, "swarm.out"), "a");
+        const child = spawn(process.execPath, args, { cwd: path.resolve(ROOT, ".."), detached: true, stdio: ["ignore", out, out] });
+        fs.closeSync(out);
         child.unref();
         setTimeout(broadcastSwarm, 250);
         return send(res, 202, JSON.stringify({ started: true, pid: child.pid, hiveId }), "application/json");
@@ -451,7 +460,7 @@ http
       try {
         if (act === "send") {
           const data = JSON.parse((await readBody(req, 5e5)) || "{}");
-          const out = chat.sendMessage(agentId, data);
+          const out = chat.sendMessage(agentId, { text: data.text, files: data.files });
           return send(res, 202, JSON.stringify({ ...out, chats: chatsPayload() }), "application/json");
         }
         if (act === "stop") {
