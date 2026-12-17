@@ -143,12 +143,14 @@ function createStreamTranslator(emit, cli = "") {
     if (t === "result" && obj.result?.conversation_id) {
       const { conversation_id, status, response, error } = obj.result;
       emit({ type: "session_id", id: conversation_id });
-      if (error || (status && status !== "SUCCESS")) {
+      const isError = Boolean(error || (status && status !== "SUCCESS"));
+      if (isError) {
         emit({ type: "error", message: error?.message || String(error || response || status) });
       } else if (!sawDelta && !emittedFinal && typeof response === "string" && response) {
         emittedFinal = true;
         emit({ type: "text_final", text: response });
       }
+      emit({ type: "turn_result", isError });
       return;
     }
 
@@ -168,6 +170,16 @@ function createStreamTranslator(emit, cli = "") {
       return;
     }
 
+    // 1b. Evento de cuota rechazada de Claude (rate_limit_event)
+    if (t === "rate_limit_event" && obj.rate_limit_info?.status === "rejected" &&
+        !obj.rate_limit_info?.isUsingOverage && obj.rate_limit_info?.overageStatus !== "allowed") {
+      const resetAt = typeof obj.rate_limit_info.resetsAt === "number" && obj.rate_limit_info.resetsAt > 0
+        ? new Date(obj.rate_limit_info.resetsAt * 1000).toISOString()
+        : "";
+      emit({ type: "quota_rejected", resetAt });
+      return;
+    }
+
     // 2. Mensajes de asistente con bloques (Claude / Agy / Grok)
     if (t === "assistant" && Array.isArray(obj.message?.content)) {
       let fullText = "";
@@ -178,6 +190,14 @@ function createStreamTranslator(emit, cli = "") {
         else if (blk.type === "tool_use") {
           emit({ type: "tool_call", id: blk.id || "", name: blk.name || "tool", input: compactVal(blk.input) });
         }
+      }
+      // Claude emite un mensaje sintético de asistente cuando falla la API (p. ej. límite de 5 h),
+      // y puede quedarse colgado después si tiene una tarea de fondo activa sin llegar a emitir result.
+      if (obj.is_api_error_message || obj.error || obj.api_error) {
+        const errMsg = fullText.trim() || (typeof obj.error === "string" ? obj.error : obj.error?.message) || String(obj.api_error || "Error del agente");
+        const quota = obj.error === "rate_limit" || obj.api_error === "usage_limit_reached" || obj.api_error_status === 429 || obj.api_error_type === "rate_limit_error";
+        emit({ type: "error", message: errMsg, ...(quota ? { quota: true } : {}), terminal: true });
+        return;
       }
       // Grok envía fragmentos con marca de tiempo, el mensaje completo y luego result.
       if (cli === "grok" && fullText) {
@@ -241,13 +261,27 @@ function createStreamTranslator(emit, cli = "") {
       return;
     }
 
+    if (t === "turn.completed") {
+      emit({ type: "turn_result", isError: false });
+      return;
+    }
+    if (t === "turn.failed") {
+      const msg = obj.error?.message || obj.message || obj.error || "Error del agente";
+      emit({ type: "error", message: String(msg), terminal: true });
+      emit({ type: "turn_result", isError: true });
+      return;
+    }
+
     // 6. Evento final `result`
     if (t === "result") {
-      if (obj.is_error && obj.result) emit({ type: "error", message: String(obj.result) });
-      else if (typeof obj.result === "string" && obj.result && !sawDelta && !emittedFinal) {
+      const quota = obj.api_error === "usage_limit_reached" || obj.api_error_status === 429 || obj.api_error_type === "rate_limit_error";
+      if (obj.is_error) {
+        emit({ type: "error", message: String(obj.result || obj.error || obj.api_error || "Error del agente"), ...(quota ? { quota: true } : {}) });
+      } else if (typeof obj.result === "string" && obj.result && !sawDelta && !emittedFinal) {
         emittedFinal = true;
         emit({ type: "text_final", text: obj.result });
       }
+      emit({ type: "turn_result", isError: Boolean(obj.is_error), ...(quota ? { quota: true } : {}) });
       return;
     }
 

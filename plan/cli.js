@@ -26,6 +26,7 @@
 //   node plan/cli.js cooldown <cli:modelo> [min]            marca un runner en pausa por cuota
 //   node plan/cli.js ready <cli:modelo>                     reactiva un runner en cooldown
 //   node plan/cli.js board [--limit 30] [--tarjeta c7]      muestra el muro append-only y holds activos
+//   node plan/cli.js historial [--limit 20] [--buscar txt]  cambios de archivos hechos desde General
 //   node plan/cli.js post <tipo> "msg" [--tarjeta c7] [--agente id]   publica en board.jsonl
 //   node plan/cli.js hold [c7] "motivo"                     detiene una tarjeta o toda la colmena
 //   node plan/cli.js unhold [c7]                            libera un hold activo
@@ -208,9 +209,11 @@ async function handleSwarmCommands() {
     const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const altoArg = flag("alto-pct");
     const medioArg = flag("medio-pct");
-    const altoPct = altoArg != null ? Number(altoArg) : runners.DEFAULT_ALTO_PCT;
-    const medioPct = medioArg != null ? Number(medioArg) : runners.DEFAULT_MEDIO_PCT;
-    if (Number.isNaN(altoPct) || Number.isNaN(medioPct) || medioPct <= 0 || altoPct <= medioPct || altoPct > 100) {
+    // Sin porcentajes: cortes naturales del pool. Con ellos: % del líder del ranking.
+    const fixed = altoArg != null || medioArg != null;
+    const altoPct = fixed ? (altoArg != null ? Number(altoArg) : runners.DEFAULT_ALTO_PCT) : null;
+    const medioPct = fixed ? (medioArg != null ? Number(medioArg) : runners.DEFAULT_MEDIO_PCT) : null;
+    if (fixed && (Number.isNaN(altoPct) || Number.isNaN(medioPct) || medioPct <= 0 || altoPct <= medioPct || altoPct > 100)) {
       die("--alto-pct y --medio-pct deben cumplir 0 < medio < alto <= 100");
     }
     const res = await runners.rankFromLeaderboard({ altoPct, medioPct, hiveId });
@@ -282,6 +285,23 @@ async function handleSwarmCommands() {
     console.log(`✓ ${runners.parseSpec(spec).spec} listo`);
     return true;
   }
+  if (cmd === "historial") {
+    const { readHistory } = require("./history");
+    const limit = +(flag("limit") || 20), q = String(flag("buscar") || "").toLowerCase();
+    let list = readHistory({ limit: 0 });
+    if (q) list = list.filter((e) => [e.summary, e.request, e.by, e.runner, ...e.files.map((f) => f.path)].join(" ").toLowerCase().includes(q));
+    list = list.slice(0, limit);
+    if (!list.length) { console.log(q ? "Ningún cambio coincide." : "Historial vacío: aún no hay cambios de archivos hechos desde General."); return true; }
+    console.log(`# Historial (últimos ${list.length}, más reciente primero)`);
+    for (const e of list) {
+      const add = e.files.reduce((n, f) => n + (f.add || 0), 0), del = e.files.reduce((n, f) => n + (f.del || 0), 0);
+      console.log(`- ${e.ts.slice(0, 16).replace("T", " ")} ${e.by ? e.by + " · " : ""}${e.runner || ""}${e.aborted ? " · detenido" : e.error ? " · con error" : ""}`);
+      console.log(`  ${e.summary || e.request || "(sin resumen)"}`);
+      if (e.summary && e.request) console.log(`  Pedido: ${e.request}`);
+      console.log(`  ${e.files.length} archivo(s) +${add} -${del}: ${e.files.slice(0, 8).map((f) => f.st + " " + f.path).join(", ")}${e.files.length > 8 ? ", …" : ""}`);
+    }
+    return true;
+  }
   if (cmd === "board") {
     const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
     const limit = +(flag("limit") || 30);
@@ -320,7 +340,9 @@ async function handleSwarmCommands() {
     const cardId = hasCard ? args[0] : "";
     const msg = hasCard ? args.slice(1).join(" ") : args.join(" ");
     if (!msg.trim()) die('uso: hold [cN] "motivo" [--grupo id]');
-    const e = appendBoard({ kind: "hold", card: cardId, msg, hiveId });
+    // Una pausa de un intérprete (lo lanza swarm con PLANNER_CARD) avisa al compositor en el momento.
+    const byWorker = Boolean(process.env.PLANNER_CARD);
+    const e = appendBoard({ kind: "hold", card: cardId, msg, hiveId, ...(byWorker ? { agent: "interprete", runner: process.env.PLANNER_AGENT || "" } : {}) });
     console.log(`✓ HOLD activo [${cardId || "GLOBAL"}]: ${e.msg}`);
     return true;
   }
@@ -329,6 +351,37 @@ async function handleSwarmCommands() {
     const cardId = args[0] && /^c\d+$/i.test(args[0]) ? args[0] : "";
     appendBoard({ kind: "unhold", card: cardId, msg: cardId ? `Hold liberado en ${cardId}` : "Holds liberados", hiveId });
     console.log(`✓ HOLD liberado [${cardId || "GLOBAL"}]`);
+    return true;
+  }
+  if (cmd === "relevo") {
+    // El compositor deja decidido quién lo releva si se queda sin cuota (se aplica sin esperar un turno).
+    const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
+    // Se edita el archivo en crudo: readChats() daría por inactivo al compositor que está ejecutando este comando.
+    const { CHATS_FILE } = require("./chat");
+    let d;
+    try { d = JSON.parse(fs.readFileSync(CHATS_FILE, "utf8")); } catch { die("no hay grupos de orquestación"); }
+    const brains = (d.agents || []).filter((a) => a.role === "brain");
+    const a = hiveId ? brains.find((x) => x.hiveId === hiveId) : brains.length === 1 ? brains[0] : null;
+    if (!a) die(hiveId ? `grupo "${hiveId}" no existe` : "indica --grupo <id>");
+    if (!args.length) {
+      const cur = (a.config?.relay || []);
+      console.log(cur.length ? `Relevo del compositor de «${a.name}»: ${cur.join(" → ")}` : `«${a.name}» no tiene relevo decidido (automático: mismo modelo por otro CLI, luego el mejor del nivel alto).`);
+      return true;
+    }
+    const list = parseModels(args.join(","));
+    const r = runners.readRunners();
+    for (const m of list) {
+      const { cli, model } = runners.parseSpec(m);
+      const c = (r.clis || []).find((x) => x.id === cli);
+      if (!c) die(`CLI "${cli}" no detectado (mira node plan/cli.js runners)`);
+      if (!(c.models || []).some((x) => x === model || runners.baseModel(cli, x) === model)) die(`modelo "${model}" no existe en ${cli}`);
+    }
+    a.config = { ...(a.config || {}), relay: list };
+    a.updatedAt = new Date().toISOString();
+    const tmp = `${CHATS_FILE}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(d, null, 2));
+    fs.renameSync(tmp, CHATS_FILE);
+    console.log(list.length ? `✓ Relevo del compositor de «${a.name}»: ${list.join(" → ")}` : `✓ Relevo del compositor de «${a.name}»: automático`);
     return true;
   }
   if (cmd === "swarm") {
@@ -656,7 +709,7 @@ function writeAndWarn(S) {
         console.error("✗ Problemas:\n  - " + p.join("\n  - ")); process.exit(1);
       }
       default:
-        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, rank, runners, tier, classify, quota, cooldown, ready, board, post, hold, unhold, orquestacion, swarm, debug`);
+        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, rank, runners, tier, classify, quota, cooldown, ready, board, historial, post, hold, unhold, orquestacion, relevo, swarm, debug`);
     }
   });
   recordCli(true, "", createdCardId ? { card: createdCardId } : {});

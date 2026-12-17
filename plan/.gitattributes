@@ -1,0 +1,2 @@
+# El historial solo crece al final: al fusionar ramas se conservan las líneas de ambos lados.
+data/historial.jsonl merge=union

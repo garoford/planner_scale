@@ -2,6 +2,7 @@
 // Sirve index.html y guarda el plan en data/plan.json (legible y editable por agentes).
 // - GET/PUT /api/plan con ETag y lock atómico: nadie pisa a nadie.
 // - GET /api/swarm, POST /api/swarm/*: estado de CLIs, cuotas, muro board.jsonl y arranque/parada de colmena.
+// - GET /api/historial: cambios de archivos hechos desde General (data/historial.jsonl).
 // - GET /api/events (SSE): avisa a la página cuando cambian plan.json, runners.json, board.jsonl o swarm.json.
 const http = require("http");
 const fs = require("fs");
@@ -18,6 +19,7 @@ const {
 } = require("./store");
 const runners = require("./runners");
 const chat = require("./chat");
+const history = require("./history");
 
 const PORT = Number(process.env.PORT) || 5171;
 const ROOT = __dirname;
@@ -45,7 +47,7 @@ const readBody = (req, limit = 5e6) => new Promise((resolve, reject) => {
 
 /* Aviso en vivo de cambios en plan.json y archivos de colmena */
 const clients = new Set();
-let lastTag = null, watchPlanT = null, watchSwarmT = null;
+let lastTag = null, watchPlanT = null, watchSwarmT = null, watchHistT = null;
 const broadcastPlan = () => {
   const txt = readPlanRaw(); if (txt == null) return;
   const t = tag(txt); if (t === lastTag) return; lastTag = t;
@@ -61,6 +63,9 @@ upgradeFile();
 lastTag = (readPlanRaw() && tag(readPlanRaw())) || null;
 fs.watch(DATA_DIR, (_, file) => {
   const f = String(file || "");
+  if (!f || f.startsWith("historial.jsonl")) {
+    clearTimeout(watchHistT); watchHistT = setTimeout(() => { for (const res of clients) res.write(`event: historial\ndata: ${Date.now().toString(36)}\n\n`); }, 120);
+  }
   if (!f || f.startsWith("plan.json")) {
     clearTimeout(watchPlanT); watchPlanT = setTimeout(broadcastPlan, 60);
   }
@@ -226,6 +231,12 @@ http
         logDebug({ src: "http", op: "PUT /api/plan", ok: false, ms: Date.now() - t0, error: err.message });
         return send(res, 500, err.message || "Error al guardar");
       }
+    }
+
+    /* ---------- Historial de cambios hechos desde General ---------- */
+    if (url === "/api/historial" && req.method === "GET") {
+      const limit = Math.min(2000, Math.max(1, Number(queryParam(req.url, "limit")) || 400));
+      return send(res, 200, JSON.stringify({ git: history.isGit(), entries: history.readHistory({ limit }) }), "application/json");
     }
 
     /* ---------- API Debug y tiempos ---------- */

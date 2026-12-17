@@ -9,7 +9,7 @@ cada proyecto. Todo lo demás (skills, este archivo, `ejemplos/`) es del taller 
   herramientas ni forma de trabajar de un equipo concreto. Eso va en `ejemplos/`.
 - **Antes de hacer `commit` y `push` (regla obligatoria para cualquier agente que dé soporte a Planner):**
   - `plan/data/plan.json` debe subirse **completamente vacío** (es la plantilla: `project: ""`, `areas: []`, `phases: []`, `cards: []`, `decisions: []`, `flows: []`, `plans: [{ "id": "plan-1", "name": "Plan 1" }]`). Comprueba con `node plan/cli.js validar` que reporte `0 tarjetas, 0 flujos, 0 decisiones`; si tiene datos de prueba, límpialo antes de hacer commit.
-  - No incluyas en el commit archivos locales ni datos de prueba dentro de `plan/data/` (`chats.json`, `runners.json`, `board.jsonl`, `debug.jsonl`, `swarm.json`, `files/`, `chat-files/`, `logs/`, `.worktrees/`).
+  - No incluyas en el commit archivos locales ni datos de prueba dentro de `plan/data/` (`chats.json`, `runners.json`, `board.jsonl`, `debug.jsonl`, `historial.jsonl`, `swarm.json`, `files/`, `chat-files/`, `logs/`, `.worktrees/`). En los proyectos instalados `historial.jsonl` sí se sube (es del equipo); aquí, en el taller, son datos de prueba.
   - Como último filtro de seguridad, `install.sh` nunca copia `plan/data/` del origen y siempre genera un `plan/data/plan.json` limpio y vacío en instalaciones nuevas (conservando el existente solo al actualizar un proyecto que ya tiene plan).
 - No metas skills, configuraciones de agentes ni archivos del taller dentro de `plan/`.
 

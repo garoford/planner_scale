@@ -602,6 +602,49 @@ main[data-w="s"] .swarm-bar { grid-template-columns: minmax(0, 1fr); }
 .swarm-head h2 { margin: 0; font-size: 14.5px; font-weight: 650; letter-spacing: -0.01em; }
 .swarm-sub { font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .swarm-empty { font-size: 13px; color: var(--ink-2); padding: 6px 0; line-height: 1.45; }
+
+/* Historial: una columna de lectura agrupada por día; la hora a la izquierda es el ritmo de la lista */
+.hist { max-width: 880px; display: grid; gap: 22px; align-content: start; }
+.hi-box { background: var(--surface); border: 1px solid var(--line); border-radius: 10px; padding: 14px 16px; display: grid; gap: 10px; }
+.hi-empty { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.5; text-wrap: pretty; }
+.hi-day { display: grid; gap: 6px; }
+.hi-day h2 { margin: 0; font-size: 13px; font-weight: 650; color: var(--ink-2); padding: 0 0 4px 88px; }
+.hi-list { list-style: none; margin: 0; padding: 0; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+.hi-item { display: grid; grid-template-columns: 56px minmax(0, 1fr) auto; gap: 4px 16px; padding: 12px 16px; align-items: start; }
+.hi-item + .hi-item { border-top: 1px solid var(--line); }
+.hi-time { font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; padding-top: 2px; white-space: nowrap; }
+.hi-main { display: grid; gap: 4px; min-width: 0; }
+.hi-sum { margin: 0; font-weight: 550; line-height: 1.4; overflow-wrap: anywhere; }
+.hi-req { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.45; overflow-wrap: anywhere; }
+.hi-req span { color: var(--ink-3); margin-right: 4px; }
+.hi-meta { margin: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; font-size: 12.5px; color: var(--ink-3); }
+.hi-meta > * + *::before { content: "·"; margin-right: 6px; color: var(--ink-3); font-weight: 400; }
+.hi-flag { font-weight: 550; }
+.hi-flag[data-k="stop"] { color: var(--warn-ink); }
+.hi-flag[data-k="err"] { color: var(--danger-ink); }
+.hi-files { font-size: 12.5px; color: var(--ink-2); margin-top: 2px; }
+.hi-files summary { cursor: pointer; width: fit-content; min-height: 28px; display: inline-flex; align-items: center; gap: 8px; border-radius: 6px; padding: 0 6px; margin-left: -6px; list-style: none; }
+.hi-files summary::-webkit-details-marker { display: none; }
+.hi-files summary svg.i { width: 13px; height: 13px; transition: transform .15s; }
+.hi-files[open] summary svg.i { transform: rotate(90deg); }
+.hi-files summary:hover { background: var(--lane); color: var(--ink); }
+.hi-files ul { list-style: none; margin: 6px 0 2px; padding: 0; display: grid; gap: 3px; }
+.hi-files li { display: grid; grid-template-columns: 16px minmax(0, 1fr) auto; gap: 8px; align-items: baseline; }
+.hi-files code { font-family: var(--sl-font-mono); font-size: 12px; color: var(--ink); overflow-wrap: anywhere; }
+.hi-st { font-family: var(--sl-font-mono); font-size: 11.5px; font-weight: 650; color: var(--ink-3); }
+.hi-st[data-st="A"] { color: var(--ok-ink); }
+.hi-st[data-st="D"] { color: var(--danger-ink); }
+.hi-n { font-variant-numeric: tabular-nums; white-space: nowrap; }
+.hi-add { color: var(--ok-ink); }
+.hi-del { color: var(--danger-ink); }
+.hi-open { height: 30px; font-size: 12.5px; }
+.msg.hi-target { outline: 2px solid var(--accent); outline-offset: 4px; border-radius: 10px; }
+@media (max-width: 640px) {
+  .hi-item { grid-template-columns: minmax(0, 1fr); padding: 12px 14px; }
+  .hi-day h2 { padding-left: 2px; }
+  .hi-open, .hi-files summary { min-height: 44px; }
+  .hi-open { justify-self: start; }
+}
 .swarm-notice {
   padding: 10px 12px; border-radius: 8px; background: var(--accent-soft); color: var(--ink);
   font-size: 13px; line-height: 1.45; display: grid; gap: 4px;
@@ -1591,6 +1634,7 @@ sl-select sl-divider { --color: var(--line); margin: 4px 0; }
     <button class="tab" data-view="roadmap" title="Roadmap (2)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 21V4m0 0h11l-2 4 2 4H5"/></svg><span>Roadmap</span></button>
     <button class="tab" data-view="flujos" title="Flujos (3)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="7" height="5" rx="1.5"/><rect x="14" y="15" width="7" height="5" rx="1.5"/><path d="M6.5 9v3.5a2 2 0 0 0 2 2h5.5"/></svg><span>Flujos</span><span class="n" id="flow-n"></span></button>
     <button class="tab" data-view="orquestacion" title="Orquestación (4)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M12 7.5v4.5m0 0-4.5 4m4.5-4 4.5 4"/></svg><span>Orquestación</span><span class="n" id="swarm-n"></span></button>
+    <button class="tab" data-view="historial" title="Historial (5)"><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M3.5 12a8.5 8.5 0 1 0 2.5-6M3.5 4.5V8H7"/><path d="M12 7.5V12l3 2"/></svg><span>Historial</span></button>
   </nav>
   <div class="side-sec">
     <div class="side-head"><span id="plans-lbl">Planes</span>
@@ -1959,7 +2003,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<
 const uid = () => Math.random().toString(36).slice(2, 9);
 const today = () => new Date().toISOString().slice(0, 10);
 const LS = "planner";
-const VIEWS = ["board", "roadmap", "flujos", "orquestacion"];
+const VIEWS = ["board", "roadmap", "flujos", "orquestacion", "historial"];
 const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const fmtTime = (iso) => { try { return TIME_FMT.format(new Date(iso)); } catch { return ""; } };
 
@@ -2013,6 +2057,7 @@ function listen() {
   const es = new EventSource("/api/events");
   es.onmessage = (e) => { if (e.data && e.data !== etag && !inflight && !dirty) refresh(true); };
   es.addEventListener("swarm", () => loadSwarm(false));
+  es.addEventListener("historial", () => { if (view === "historial") loadHist(false); else HI = null; });
 }
 // Busca los CLIs instalados. Lo usan Orquestación y el selector de CLI del chat
 async function scanClis(auto = false, result = null) {
@@ -2505,7 +2550,7 @@ function renderView() {
   document.querySelectorAll(".tabs .tab[data-view]").forEach((t) => (t.dataset.view === view ? t.setAttribute("aria-current", "page") : t.removeAttribute("aria-current")));
   // Título: en el tablero, el nombre del plan; Roadmap y Flujos son de todo el proyecto
   renderPlans();
-  $("#page-title").textContent = view === "board" ? plan(curPlan()).name : { roadmap: "Roadmap", flujos: "Flujos", orquestacion: "Orquestación" }[view];
+  $("#page-title").textContent = view === "board" ? plan(curPlan()).name : { roadmap: "Roadmap", flujos: "Flujos", orquestacion: "Orquestación", historial: "Historial" }[view];
   renderPlanSum();
   $("#flow-n").textContent = S.flows.length || "";
   updateSwarmBadge();
@@ -2513,7 +2558,9 @@ function renderView() {
   m.classList.toggle("full", view === "flujos");
   document.body.dataset.view = view; document.body.classList.toggle("flow-full", view === "flujos" && flowFull);
   if (view === "flujos") { m.innerHTML = flowsHTML(); m.querySelectorAll(".flow-desc").forEach(fit); drawFlow(); return; }
+  $("#filters").hidden = view === "historial"; // el historial no tiene áreas
   if (view === "orquestacion") { m.innerHTML = swarmHTML(); return; }
+  if (view === "historial") { m.innerHTML = histHTML(); return; }
   const scroll = [...m.querySelectorAll(".cards")].map((el) => el.scrollTop), mainScroll = m.scrollTop;
   {
     const lanes = view === "board" ? S.columns : [...S.phases, { id: "", name: "Sin fase" }];
@@ -2541,6 +2588,7 @@ function setView(v) {
   try { localStorage.setItem(LS + "-view", v); } catch {}
   history.replaceState(null, "", "#" + v);
   if (v === "orquestacion") loadSwarm(!SW);
+  if (v === "historial") loadHist(!HI);
   render();
   if (dockTab === "orquest") renderDock();
 }
@@ -2994,8 +3042,8 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "Escape" && flowFull && view === "flujos" && !typing) { flowFull = false; autoFit = true; render(); return; }
   if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
   if (e.key === "/") { e.preventDefault(); $("#q").focus(); }
-  if (e.key === "n" || e.key === "N") { if (view === "orquestacion") return; e.preventDefault(); newItem(); }
-  if (["1", "2", "3", "4"].includes(e.key)) setView(VIEWS[+e.key - 1]);
+  if (e.key === "n" || e.key === "N") { if (view === "orquestacion" || view === "historial") return; e.preventDefault(); newItem(); }
+  if (["1", "2", "3", "4", "5"].includes(e.key)) setView(VIEWS[+e.key - 1]);
 });
 
 document.addEventListener("visibilitychange", () => { if (!document.hidden && !inflight && !dirty) refresh(false); });
@@ -3451,6 +3499,87 @@ let debugOpen = false;
 main.addEventListener("toggle", e => {
   if (e.target.matches(".diagnostics") && e.target.isConnected) debugOpen = e.target.open;
 }, true);
+/* ---------- Historial: cambios de archivos hechos desde General ---------- */
+let HI = null, hiLoading = false, hiError = "";
+async function loadHist(showLoading = true) {
+  if (showLoading) { hiLoading = true; hiError = ""; if (view === "historial") render(); }
+  try {
+    const r = await fetch("/api/historial", { cache: "no-store" });
+    if (!r.ok) throw new Error("El servidor no devolvió el historial.");
+    HI = await r.json(); hiError = "";
+  } catch (e) { hiError = e.message === "Failed to fetch" ? "Sin conexión con el servidor local." : e.message || "Sin conexión con el servidor local."; }
+  hiLoading = false;
+  if (view === "historial") render();
+}
+const HI_ST = { A: "Nuevo", M: "Modificado", D: "Borrado" };
+const HI_DAY = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" });
+function histDay(iso) {
+  const d = new Date(iso), t = new Date(); t.setHours(0, 0, 0, 0);
+  const k = new Date(d); k.setHours(0, 0, 0, 0);
+  const diff = Math.round((t - k) / 86400000);
+  return diff === 0 ? "Hoy" : diff === 1 ? "Ayer" : HI_DAY.format(d);
+}
+const histLines = (f) => f.bin ? `<span class="hi-n">binario</span>` : f.add == null ? "" : `<span class="hi-n"><span class="hi-add">+${f.add}</span> <span class="hi-del">−${f.del}</span></span>`;
+function histItemHTML(e) {
+  const files = e.files || [];
+  const add = files.reduce((n, f) => n + (f.add || 0), 0), del = files.reduce((n, f) => n + (f.del || 0), 0);
+  const counted = files.some((f) => f.add != null);
+  const title = e.summary || e.request || "Sin resumen";
+  const chatHere = e.chat && (CH.agents || []).some((a) => a.id === e.chat);
+  const state = e.aborted ? `<span class="hi-flag" data-k="stop">Detenido</span>` : e.error ? `<span class="hi-flag" data-k="err">Terminó con error</span>` : "";
+  const fileList = files.map((f) => `<li><span class="hi-st" data-st="${esc(f.st)}" title="${HI_ST[f.st] || ""}" aria-label="${HI_ST[f.st] || ""}">${esc(f.st)}</span><code translate="no">${esc(f.path)}</code>${histLines(f)}</li>`).join("");
+  return `<li class="hi-item">
+    <time class="hi-time" datetime="${esc(e.ts)}">${fmtTime(e.ts)}</time>
+    <div class="hi-main">
+      <p class="hi-sum">${esc(title)}</p>
+      ${e.summary && e.request ? `<p class="hi-req"><span>Pedido</span> ${esc(e.request)}</p>` : ""}
+      <p class="hi-meta">${e.by ? `<span>${esc(e.by)}</span>` : ""}${e.runner ? `<span translate="no">${esc(e.runner)}</span>` : ""}${state}</p>
+      <details class="hi-files">
+        <summary><svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="m9 6 6 6-6 6"/></svg>${files.length} archivo${files.length === 1 ? "" : "s"}${counted ? ` <span class="hi-n"><span class="hi-add">+${add}</span> <span class="hi-del">−${del}</span></span>` : ""}</summary>
+        <ul>${fileList}</ul>
+      </details>
+    </div>
+    ${chatHere ? `<button class="btn ghost hi-open" type="button" data-hist-chat="${esc(e.chat)}" data-hist-msg="${esc(e.msg || "")}">Ver en el chat</button>` : ""}
+  </li>`;
+}
+function histHTML() {
+  if (!HI && (hiLoading || !hiError)) return `<div class="hist"><p class="hi-empty">Cargando…</p></div>`;
+  if (!HI) return `<div class="hist"><div class="hi-box"><p class="hi-empty">No se pudo leer el historial: ${esc(hiError)}</p><div><button class="btn" id="hist-retry" type="button">Reintentar</button></div></div></div>`;
+  const all = HI.entries || [];
+  if (!all.length) {
+    return `<div class="hist"><p class="hi-empty">${HI.git === false ? "Sin git no hay historial." : "Sin cambios todavía."}</p></div>`;
+  }
+  const list = !query ? all : all.filter((e) => [e.summary, e.request, e.by, e.runner, ...(e.files || []).map((f) => f.path)].join(" ").toLowerCase().includes(query));
+  if (!list.length) return `<div class="hist"><p class="hi-empty">Sin coincidencias</p></div>`;
+  const days = [];
+  for (const e of list) { const d = histDay(e.ts); if (!days.length || days[days.length - 1].d !== d) days.push({ d, items: [] }); days[days.length - 1].items.push(e); }
+  return `<div class="hist">${days.map((g, i) => `<section class="hi-day" aria-labelledby="hi-d${i}">
+    <h2 id="hi-d${i}">${esc(g.d)}</h2>
+    <ol class="hi-list">${g.items.map(histItemHTML).join("")}</ol>
+  </section>`).join("")}</div>`;
+}
+// Abre el chat de General donde se hizo el cambio y lleva a su mensaje
+function openHistChat(chatId, msgId) {
+  const a = (CH.agents || []).find((x) => x.id === chatId);
+  if (!a) return toast("Ese chat ya no está en este equipo.");
+  selectChat(a);
+  let tries = 0;
+  const seek = () => {
+    const el = msgId && $("#dock").querySelector(`.msg[data-mid="${CSS.escape(msgId)}"]`);
+    if (el) {
+      el.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
+      el.classList.add("hi-target"); setTimeout(() => el.classList.remove("hi-target"), 1800);
+    } else if (++tries < 12) setTimeout(seek, 120);
+  };
+  seek();
+}
+main.addEventListener("click", (e) => {
+  if (view !== "historial") return;
+  const b = e.target.closest("[data-hist-chat]");
+  if (b) return openHistChat(b.dataset.histChat, b.dataset.histMsg);
+  if (e.target.closest("#hist-retry")) loadHist(true);
+});
+
 function swarmHTML() {
   if (swLoading && !SW) return `<div class="swarm"><div class="swarm-sec"><p class="swarm-empty">Cargando…</p></div></div>`;
   if (swError && !SW) return `<div class="swarm"><div class="swarm-sec"><p class="swarm-empty">${esc(swError)}</p><div><button class="btn" id="sw-retry" type="button">Reintentar</button></div></div></div>`;
@@ -3517,7 +3646,7 @@ function swarmHTML() {
   const qMap = SW?.quotaBySpec || {};
   const rkMap = r.rankings || {};
   const rankMetaHTML = r.rankingLeader && r.rankingCutoffs
-    ? `<p class="rank-meta">Prioridad según <a href="${esc(r.rankingSource || "https://artificialanalysis.ai/leaderboards/models")}" target="_blank" rel="noopener">Artificial Analysis</a> · líder <span translate="no">${esc(r.rankingLeader.name)}</span> (${r.rankingLeader.score}) · Alto ≥${r.rankingCutoffs.altoMin} · Medio ≥${r.rankingCutoffs.medioMin}</p>`
+    ? `<p class="rank-meta">Prioridad según <a href="${esc(r.rankingSource || "https://artificialanalysis.ai/leaderboards/models")}" target="_blank" rel="noopener">Artificial Analysis</a> · líder <span translate="no">${esc(r.rankingLeader.name)}</span> (${r.rankingLeader.score}) · Alto ≥${r.rankingCutoffs.altoMin} · Medio ≥${r.rankingCutoffs.medioMin}${r.rankingCutoffs.method === "cortes naturales" ? " · cortes según los huecos entre modelos" : ""}</p>`
     : "";
   const tiersHTML = ["alto", "medio", "bajo"].map((t) => {
     const specs = r.tiers?.[t] || [];
@@ -4886,7 +5015,7 @@ const normView = (v) => (v === "recursos" ? "roadmap" : v === "colmena" ? "orque
 let saved = null; try { saved = normView(localStorage.getItem(LS + "-view")); } catch {}
 const hashView = normView(fromHash);
 view = VIEWS.includes(hashView) ? hashView : VIEWS.includes(saved) ? saved : "board";
-load().then(() => { renderFilters(); render(); listen(); loadSwarm(false); });
+load().then(() => { renderFilters(); render(); listen(); loadSwarm(false); if (view === "historial") loadHist(true); });
 </script>
 <dialog class="ask settings-dialog" id="settings-dialog" aria-label="Configuración">
   <div class="settings-grid">

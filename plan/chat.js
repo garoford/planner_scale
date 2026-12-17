@@ -6,6 +6,7 @@ const path = require("path");
 const { spawn } = require("child_process");
 const { DATA_DIR, LOGS_DIR, normEffort, logDebug, readBoard, readSwarmState, deleteGroupBoard, clearDebug } = require("./store");
 const runners = require("./runners");
+const history = require("./history");
 const { buildChatCommand, createStreamTranslator, stripAnsi } = require("./translator");
 
 const CHATS_FILE = path.join(DATA_DIR, "chats.json");
@@ -66,6 +67,8 @@ function normGroupConfig(cfg) {
     plan: String(c.plan || "").trim(),
     maxParallel: Number.isFinite(mp) && mp >= 1 ? Math.min(12, Math.round(mp)) : 3,
     testCmd: String(c.testCmd || "").trim().slice(0, 300),
+    // Relevo del propio compositor, decidido por él de antemano (cli:modelo en orden).
+    relay: Array.isArray(c.relay) ? c.relay.map((x) => String(x).trim()).filter((x) => /^[a-z0-9_-]+:[^\s,]+$/i.test(x)).slice(0, 6) : [],
   };
 }
 
@@ -263,12 +266,20 @@ function deleteAgent(id, { hiveId = "", item = "", cardId = "", createdAt = "" }
   notifyChange();
 }
 
+function killTree(child, sig) {
+  try { if (process.platform !== "win32" && child.pid) process.kill(-child.pid, sig); else child.kill(sig); }
+  catch { try { child.kill(sig); } catch {} }
+}
+
 function stopTurn(id) {
   const run = activeRuns.get(id);
   if (!run) return false;
   run.aborted = true;
-  try { run.child.kill("SIGTERM"); } catch {}
-  setTimeout(() => { try { run.child.kill("SIGKILL"); } catch {} }, 3000);
+  killTree(run.child, "SIGTERM");
+  setTimeout(() => {
+    killTree(run.child, "SIGKILL");
+    run.forceFinish?.();
+  }, 3000);
   return true;
 }
 
@@ -297,8 +308,17 @@ function buildPromptForAgent(agent, userText, files, agents) {
       `Regla de confirmación: antes de lanzar la ejecución paralela, informa claramente al usuario cuántos intérpretes paralelos (--max N) usarás y qué tarjetas/niveles ejecutará cada uno, y espera su confirmación.`,
       `Cuando el usuario confirme, ejecuta: node plan/cli.js swarm --grupo ${agent.hiveId} --max ${cfg.maxParallel}${cfg.plan ? " --plan " + cfg.plan : ""}${cfg.testCmd ? ' --test "' + cfg.testCmd + '"' : ""} (ajusta --max o --card si el usuario pide cambios).`,
       "Ese comando deja la ejecución corriendo en segundo plano y vuelve enseguida. No la esperes (nada de sleep ni de consultar en bucle): cuenta al usuario qué lanzaste y termina tu turno. Cuando la ejecución termine, el planner te escribirá en este chat con el resumen para que revises, integres y respondas.",
+      "Antes de lanzar una ola, planifica para que nadie se bloquee: identifica los contratos que varias tarjetas van a tocar (esquema de datos, tipos compartidos, registro de rutas u OpenAPI, historial, eventos, arranque de servicios) y sácalos a tarjetas propias, pequeñas, de nivel alto y sin otras dependencias, que corran primero; las demás deben depender de ellas (`--deps`). " +
+        "Parte las tarjetas que mezclen un contrato compartido con mucho trabajo propio. Si una tarjeta llega al tiempo límite dos veces, divídela. " +
+        "Cuando te lleguen pausas de intérpretes, agrúpalas por causa y resuelve cada causa una sola vez.",
+      (cfg.relay.length
+        ? `Tu relevo si te quedas sin cuota (lo decidiste tú; cámbialo si el pool cambia): ${cfg.relay.join(" → ")}.`
+        : "Aún no decidiste tu relevo: si te quedas sin cuota a mitad de un turno, el planner sigue con el mismo modelo por otro CLI o con el mejor del nivel alto.") +
+        ` Para decidirlo tú, ejecuta \`node plan/cli.js relevo "cli:modelo,cli:modelo" --grupo ${agent.hiveId}\` (2-4 entradas, en orden; incluye tu mismo modelo por otros CLIs si quieres seguir igual); se aplica al instante sin preguntarte.`,
       "Elección de modelo por tarjeta: el orquestador reparte solo según el nivel (`--tier`), pero tú puedes fijar qué modelos prefieres para una tarjeta concreta, en orden: " +
         "`node plan/cli.js set <cN> modelos \"cli:modelo,cli:modelo\"` (vacío = automático). Usa el primero con cuota; si ninguno tiene, vuelve al reparto por nivel. " +
+        "Esa lista es también el orden de relevo: si el que trabaja se queda sin cuota o llega al tiempo límite, sigue al instante el siguiente de la lista con el avance guardado, sin esperarte. Decide los relevos al planificar, no después: pon 2-4 entradas por tarjeta y, si quieres que siga el mismo modelo, inclúyelo por todos los CLIs que lo ofrezcan (el pool muestra un mismo modelo por varios CLIs; cada CLI es una cuenta con su propia cuota). " +
+        "Sin lista, el relevo automático prueba primero el mismo modelo por otro CLI y luego otro cercano del nivel. " +
         "Elige según la tarea: los de mejor puntaje para arquitectura, contratos, seguridad o bugs difíciles; los rápidos y con mucha cuota para tareas mecánicas o que siguen un patrón ya hecho; " +
         "reparte las tarjetas paralelas entre CLIs distintos para no agotar una sola cuenta; ajusta `--effort` a la dificultad real (en modelos con variantes, el razonamiento elige la variante). " +
         "Si no hay una razón clara, no fijes modelos y deja que reparta el orquestador.",
@@ -393,13 +413,17 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
     sessionId: agent.cliSessionId || "",
   });
 
+  // General: foto del estado git antes del turno, para registrar en el historial lo que cambie.
+  const snap = agent.role === "consult" ? history.snapshot() : null;
   const startedAt = Date.now();
+  // Grupo de procesos propio: al detenerlo o destrabar un cierre colgado también se cierran hijos directos.
   const child = spawn(bin, args, {
     cwd: REPO_ROOT,
+    detached: process.platform !== "win32",
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, PLANNER_HIVE: agent.role === "brain" ? agent.hiveId : "", PLANNER_AGENT: `${agent.cli}:${agent.model}` },
   });
-  const runRec = { child, aborted: false };
+  const runRec = { child, aborted: false, forceFinish: null };
   activeRuns.set(id, runRec);
   emitEvent(id, { type: "turn_start", messageId: asstMsg.id, userMsg, runner: `${agent.cli}:${agent.model}` });
 
@@ -410,6 +434,36 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
   let stderrTail = "";
   let capturedSid = agent.cliSessionId || "";
   let saveTimer = null;
+  let endTimer = null;
+  let exitTimer = null;
+  let killTimer = null;
+  let finished = false;
+  let quotaFlag = false;
+  let quotaResetAt = "";
+  let resultCode = null;
+  let forcedEnd = false;
+  let forcedCode = 0;
+
+  const clearEndTimer = () => {
+    if (endTimer) { clearTimeout(endTimer); endTimer = null; }
+  };
+  const scheduleEnd = (ms, code) => {
+    if (finished) return;
+    clearEndTimer();
+    endTimer = setTimeout(() => {
+      endTimer = null;
+      if (finished) return;
+      // El CLI ya emitió su resultado o un error terminal pero sigue vivo (p. ej. un servidor de fondo).
+      forcedEnd = true;
+      forcedCode = code;
+      killTree(child, "SIGTERM");
+      killTimer = setTimeout(() => {
+        killTimer = null;
+        killTree(child, "SIGKILL");
+        finish(code);
+      }, 2500);
+    }, ms);
+  };
 
   const persistProgress = () => {
     saveTimer = null;
@@ -429,19 +483,27 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       capturedSid = ev.id;
       return;
     }
+    if (ev.type === "quota_rejected") {
+      quotaFlag = true;
+      if (ev.resetAt) quotaResetAt = ev.resetAt;
+      return;
+    }
     if (ev.type === "text_delta" || ev.type === "text_final") {
+      if (resultCode === null) clearEndTimer();
       textAcc += ev.text;
       emitEvent(id, { type: "text_delta", messageId: asstMsg.id, text: ev.text });
       scheduleSave();
       return;
     }
     if (ev.type === "thinking_delta") {
+      if (resultCode === null) clearEndTimer();
       thinkAcc += ev.text;
       emitEvent(id, { type: "thinking_delta", messageId: asstMsg.id, text: ev.text });
       scheduleSave();
       return;
     }
     if (ev.type === "tool_call") {
+      if (resultCode === null) clearEndTimer();
       const existing = ev.id ? toolsAcc.find((t) => t.id === ev.id) : null;
       if (existing) {
         if (ev.input) existing.input = ev.input;
@@ -453,6 +515,7 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       return;
     }
     if (ev.type === "tool_result") {
+      if (resultCode === null) clearEndTimer();
       const target = (ev.id && toolsAcc.find((t) => t.id === ev.id)) || toolsAcc[toolsAcc.length - 1];
       if (target) { target.ok = ev.ok; target.output = ev.output || ""; }
       emitEvent(id, { type: "tool_result", messageId: asstMsg.id, id: target?.id || ev.id, ok: ev.ok, output: ev.output || "" });
@@ -460,8 +523,17 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       return;
     }
     if (ev.type === "error") {
+      const same = errText && errText === ev.message;
       errText = ev.message;
-      emitEvent(id, { type: "error", messageId: asstMsg.id, message: ev.message });
+      if (ev.quota) quotaFlag = true;
+      if (!same) emitEvent(id, { type: "error", messageId: asstMsg.id, message: ev.message });
+      if (ev.terminal && resultCode === null) scheduleEnd(8000, 1);
+      return;
+    }
+    if (ev.type === "turn_result") {
+      resultCode = ev.isError ? 1 : 0;
+      if (ev.quota) quotaFlag = true;
+      scheduleEnd(4000, resultCode);
     }
   }, agent.cli);
 
@@ -483,7 +555,12 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
   });
 
   const finish = (code, spawnErr = "") => {
+    if (finished) return;
+    finished = true;
     if (saveTimer) { clearTimeout(saveTimer); saveTimer = null; }
+    clearEndTimer();
+    if (exitTimer) { clearTimeout(exitTimer); exitTimer = null; }
+    if (killTimer) { clearTimeout(killTimer); killTimer = null; }
     translator.flush();
     activeRuns.delete(id);
     if (rlLast) { try { runners.ingestQuotaFromOutput("claude", rlLast); } catch {} }
@@ -494,9 +571,9 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
     }
     const rawErr = spawnErr || errText || (code !== 0 && !aborted ? stderrTail.trim().slice(-350) || `El CLI salió con código ${code}` : "");
     const ok = !aborted && code === 0 && !rawErr;
-    const isQuota = !ok && !aborted && runners.isQuotaError(rawErr + "\n" + stderrTail, code);
+    const isQuota = !ok && !aborted && (quotaFlag || runners.isQuotaError(rawErr + "\n" + stderrTail, code || 1));
     if (isQuota) {
-      runners.markCooldown(`${agent.cli}:${agent.model}`, { output: rawErr + "\n" + stderrTail, reason: "quota" });
+      runners.markCooldown(`${agent.cli}:${agent.model}`, { output: [rawErr, stderrTail, quotaResetAt].filter(Boolean).join("\n"), reason: "quota" });
     }
     runners.markRunResult(`${agent.cli}:${agent.model}`, { ok, durationMs: ms });
     logDebug({
@@ -529,6 +606,15 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
     }
     emitEvent(id, { type: "turn_done", messageId: asstMsg.id, ok, aborted, ms, error: rawErr });
     notifyChange();
+    if (snap) setImmediate(() => {
+      const entry = history.recordTurn(snap, {
+        chat: id, chatName: agent.name || "", msg: asstMsg.id, runner: `${agent.cli}:${agent.model}`,
+        request: cleanText, reply: textAcc, ok, aborted,
+        // Si hay una orquestación corriendo, sus fusiones no son de este turno.
+        includeCommits: !readSwarmState().running,
+      });
+      if (entry) notifyChange();
+    });
     if (isQuota && a?.role === "brain") {
       try { relayBrain(id, { spec: `${agent.cli}:${agent.model}`, partial: textAcc, relayDepth }); } catch (err) {
         logDebug({ src: "chat", op: "brain_relay", ok: false, error: err.message, meta: { agentId: id } });
@@ -537,8 +623,18 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       setTimeout(flushNotices, 400);
     }
   };
+  runRec.forceFinish = () => finish(1);
 
-  child.on("close", (code) => finish(code ?? 0));
+  child.on("close", (code) => finish(forcedEnd ? forcedCode : (code ?? 0)));
+  // Si un nieto dejó stdout/stderr abiertos, «close» no llega: tras salir el proceso, fuerza cierre.
+  child.on("exit", (code) => {
+    if (finished) return;
+    exitTimer = setTimeout(() => {
+      exitTimer = null;
+      killTree(child, "SIGKILL");
+      finish(forcedEnd ? forcedCode : (code ?? 0));
+    }, 3000);
+  });
   child.on("error", (err) => finish(1, err.message));
 
   return { agentId: id, userMsg, assistantMsgId: asstMsg.id };
@@ -555,7 +651,9 @@ function relayBrain(id, { spec, partial = "", relayDepth = 0 }) {
   const a = d.agents.find((x) => x.id === id);
   if (!a) return;
   const now = new Date().toISOString();
-  const opts = { exclude: [spec], excludeClis: [runners.parseSpec(spec).cli], hiveId: a.hiveId };
+  // Primero la lista de relevo que el compositor dejó decidida; si no hay o nadie tiene cuota, la regla automática.
+  const relayList = normGroupConfig(a.config).relay.filter((x) => runners.parseSpec(x).spec !== runners.parseSpec(spec).spec);
+  const opts = { exclude: [spec], excludeClis: [runners.parseSpec(spec).cli], hiveId: a.hiveId, sameModelAs: spec, prefer: relayList };
   const pick = relayDepth < MAX_RELAYS ? (runners.pickRunner("alto", opts) || runners.pickRunner("medio", opts)) : null;
   if (!pick) {
     a.messages.push({ id: "m" + Date.now().toString(36) + "s", role: "system", kind: "relay", ts: now,
@@ -588,7 +686,15 @@ function relayBrain(id, { spec, partial = "", relayDepth = 0 }) {
 
 /* ---------- Avisos del planner al compositor (fin de la orquestación) ---------- */
 
-const pendingNotices = new Map(); // agentId -> { text, ts }
+const pendingNotices = new Map(); // agentId -> { texts: [], noticeTs?, holdTs? }
+const HOLD_GROUP_MS = 20000; // espera este rato tras la última pausa para avisar de varias juntas
+let holdTimer = null;
+const queueNotice = (id, text, mark) => {
+  const n = pendingNotices.get(id) || { texts: [] };
+  n.texts.push(text);
+  Object.assign(n, mark);
+  pendingNotices.set(id, n);
+};
 
 // Busca en el muro orquestaciones terminadas que el compositor de cada grupo aún no conoce.
 function checkNotices() {
@@ -597,7 +703,28 @@ function checkNotices() {
   for (const a of d.agents) {
     if (a.role !== "brain") continue;
     if (!a.noticeTs) { a.noticeTs = new Date().toISOString(); changed = true; continue; }
-    if (pendingNotices.has(a.id)) continue;
+    const pend = pendingNotices.get(a.id);
+    // Pausas que los intérpretes levantan a mitad de la ejecución: avisan al compositor en el momento
+    // (agrupadas) para que resuelva el bloqueo sin esperar a que termine la ola.
+    const holdFrom = pend?.holdTs || a.holdNoticeTs || a.noticeTs;
+    const newHolds = readBoard({ limit: 300, hiveId: a.hiveId, kind: "hold" }).filter((e) => e.ts > holdFrom && e.agent === "interprete");
+    if (newHolds.length) {
+      const wait = HOLD_GROUP_MS - (Date.now() - Date.parse(newHolds.at(-1).ts));
+      if (wait > 0) {
+        clearTimeout(holdTimer);
+        holdTimer = setTimeout(() => { try { checkNotices(); } catch {} }, wait + 200);
+      } else {
+        const running = readSwarmState().running;
+        queueNotice(a.id, [
+          `${newHolds.length === 1 ? "Un intérprete pausó una tarjeta" : `Los intérpretes pausaron ${newHolds.length} tarjetas`}${running ? " mientras la ejecución sigue corriendo" : ""}:`,
+          newHolds.map((e) => `- [${e.card || "GLOBAL"}]${e.runner ? " " + e.runner + ":" : ""} ${String(e.msg).slice(0, 400)}`).join("\n"),
+          "Si varias pausas comparten la causa, resuélvela una vez: arregla el contrato común tú mismo o crea una tarjeta para ello, y libera con `node plan/cli.js unhold <cN>` las que ya puedan seguir. " +
+            (running ? "La ejecución en curso retoma sola las tarjetas liberadas (revisa cada 15 s); no la relances." : "La ejecución ya terminó: relánzala cuando las hayas liberado.") +
+            " Si una pausa necesita una decisión del usuario, pregúntasela.",
+        ].join("\n"), { holdTs: newHolds.at(-1).ts });
+      }
+    }
+    if (pend?.noticeTs) continue;
     const entries = readBoard({ limit: 600, hiveId: a.hiveId }).filter((e) => e.ts > a.noticeTs);
     const fin = entries.filter((e) => e.agent === "swarm" && /^Orquestación finalizada/.test(e.msg || "")).at(-1);
     if (!fin) continue;
@@ -622,7 +749,7 @@ function checkNotices() {
       quota.length ? `Se quedaron sin cuota: ${quota.join(", ")}.` : "",
       `Revisa el resultado (node plan/cli.js, node plan/cli.js board --grupo ${a.hiveId}), corrige o relanza lo que falte y cuéntale al usuario cómo quedó.`,
     ].filter(Boolean).join("\n\n");
-    pendingNotices.set(a.id, { text, ts: fin.ts });
+    queueNotice(a.id, text, { noticeTs: fin.ts, holdTs: fin.ts });
   }
   if (changed) writeChats(d);
   flushNotices();
@@ -636,9 +763,10 @@ function flushNotices() {
     const d = readChats();
     const a = d.agents.find((x) => x.id === id);
     if (!a) continue;
-    a.noticeTs = n.ts;
+    if (n.noticeTs) a.noticeTs = n.noticeTs;
+    if (n.holdTs) a.holdNoticeTs = n.holdTs;
     writeChats(d);
-    try { sendMessage(id, { text: n.text, from: "planner" }); }
+    try { sendMessage(id, { text: n.texts.join("\n\n---\n\n"), from: "planner" }); }
     catch (err) { logDebug({ src: "chat", op: "brain_notice", ok: false, error: err.message, meta: { agentId: id } }); }
   }
 }

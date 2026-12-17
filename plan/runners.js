@@ -256,15 +256,21 @@ async function probeGrokBuild() {
   };
 }
 
+const GROK_NATIVE_GROUP = "Modelos Grok";
+const GROK_OTHER_GROUP = "Modelos de terceros";
+const isGrokNative = (model) => /^grok(-|$)/i.test(String(model || ""));
+
 function parseGrokUsage(stdout) {
   try {
     const j = JSON.parse(String(stdout || "").trim());
     if (!j || typeof j.usedPercent !== "number") return [];
     const remainingPct = Math.max(0, Math.round((100 - j.usedPercent) * 10) / 10);
     const payg = j.payAsYouGo?.mode === "enabled";
+    // El porcentaje del CLI es solo de los modelos propios de Grok; los de terceros tienen su propio
+    // límite mensual, que el CLI no expone (se aprende del error de límite, ver learnQuotaExhausted).
     return [{
-      group: j.plan ? `Plan ${j.plan}` : "Plan",
-      window: j.period || "mensual",
+      group: GROK_NATIVE_GROUP,
+      window: j.period === "monthly" ? "mensual" : j.period || "mensual",
       remainingPct,
       usedPct: Math.round(j.usedPercent * 10) / 10,
       resetAt: j.resetsAt || "",
@@ -625,6 +631,33 @@ async function fetchCliQuota(c) {
   return null;
 }
 
+// Ventanas aprendidas de un error de límite (el CLI no las informa) que siguen vigentes y que la
+// consulta nueva no cubre.
+function learnedWindows(c, fresh = []) {
+  return (c.quota || []).filter((q) => q.learned && (!q.resetAt || Date.parse(q.resetAt) > Date.now()) &&
+    !fresh.some((f) => f.group === q.group && f.window === q.window));
+}
+
+// Un modelo dio error de límite: si el CLI agrupa la cuota (grok: propios / terceros), marca agotado
+// todo su grupo hasta el reinicio, para no probar sus modelos uno por uno.
+function learnQuotaExhausted(d, spec, output, untilIso) {
+  const { cli, model } = parseSpec(spec);
+  if (cli !== "grok") return false;
+  const c = (d.clis || []).find((x) => x.id === cli);
+  if (!c) return false;
+  const group = isGrokNative(model) ? GROK_NATIVE_GROUP : GROK_OTHER_GROUP;
+  const monthly = (c.quota || []).find((q) => q.group === GROK_NATIVE_GROUP)?.resetAt || "";
+  // El ciclo es el mismo para los dos grupos: si se conoce la hora exacta del reinicio, manda esa.
+  const resetAt = monthly && (!untilIso || Math.abs(Date.parse(monthly) - Date.parse(untilIso)) < 36 * 3600 * 1000) ? monthly : untilIso || monthly;
+  c.quota = (c.quota || []).filter((q) => !(q.group === group && q.learned));
+  if (group === GROK_NATIVE_GROUP) {
+    for (const q of c.quota) if (q.group === group) q.remainingPct = 0;
+    if (c.quota.some((q) => q.group === group)) return true;
+  }
+  c.quota.push({ group, window: "mensual", remainingPct: 0, usedPct: 100, resetAt, learned: true });
+  return true;
+}
+
 // Guarda la cuota de un CLI sobre el runners.json más reciente (no pisa cooldowns escritos entretanto).
 function storeCliQuota(cliId, quota) {
   if (!Array.isArray(quota) || !quota.length) return null;
@@ -667,7 +700,7 @@ async function refreshQuotas({ force = false, maxAgeMs = null } = {}) {
   for (const [id, r] of results) {
     const c = fresh.clis.find((x) => x.id === id);
     if (!c || !r) continue;
-    if (r.quota.length) c.quota = r.quota;
+    if (r.quota.length) c.quota = [...r.quota, ...learnedWindows(c, r.quota)];
     c.quotaAt = now;
   }
   fresh.quotaCheckedAt = now;
@@ -681,7 +714,11 @@ function quotaForSpec(d, spec) {
   const c = (d.clis || []).find((x) => x.id === cli);
   if (!c || !Array.isArray(c.quota) || !c.quota.length) return null;
   let relevant = c.quota;
-  if (cli === "agy") {
+  if (cli === "grok") {
+    const group = isGrokNative(model) ? GROK_NATIVE_GROUP : GROK_OTHER_GROUP;
+    relevant = c.quota.filter((q) => q.group === group);
+    if (!relevant.length) return null;
+  } else if (cli === "agy") {
     const isGem = /gemini/i.test(model);
     const isClaudeGpt = /claude|gpt/i.test(model);
     const filtered = c.quota.filter((q) => (isGem ? /gemini/i.test(q.group) : isClaudeGpt ? /claude|gpt/i.test(q.group) : true));
@@ -888,7 +925,46 @@ function matchModelToLeaderboard(cliId, model, bySlug) {
   return null;
 }
 
-async function rankFromLeaderboard({ altoPct = DEFAULT_ALTO_PCT, medioPct = DEFAULT_MEDIO_PCT, timeoutMs = 15000, hiveId = "" } = {}) {
+// Cortes naturales 1D exactos (Fisher-Jenks): parte los puntajes en k grupos con la menor dispersión
+// interna. Devuelve los grupos de mayor a menor.
+function naturalBreaks(values, k) {
+  const v = [...values].sort((a, b) => b - a), n = v.length;
+  k = Math.max(1, Math.min(k, n));
+  const pre = [0], pre2 = [0];
+  for (const x of v) { pre.push(pre[pre.length - 1] + x); pre2.push(pre2[pre2.length - 1] + x * x); }
+  const cost = (i, j) => { const m = j - i + 1, s1 = pre[j + 1] - pre[i]; return pre2[j + 1] - pre2[i] - (s1 * s1) / m; };
+  const dp = Array.from({ length: k + 1 }, () => Array(n).fill(Infinity));
+  const cut = Array.from({ length: k + 1 }, () => Array(n).fill(0));
+  for (let j = 0; j < n; j++) dp[1][j] = cost(0, j);
+  for (let g = 2; g <= k; g++) for (let j = g - 1; j < n; j++) for (let i = g - 1; i <= j; i++) {
+    const c = dp[g - 1][i - 1] + cost(i, j);
+    if (c < dp[g][j]) { dp[g][j] = c; cut[g][j] = i; }
+  }
+  const groups = [];
+  let j = n - 1;
+  for (let g = k; g >= 1; g--) { const i = g === 1 ? 0 : cut[g][j]; groups.unshift(v.slice(i, j + 1)); j = i - 1; }
+  return groups;
+}
+
+// Niveles por los huecos reales entre puntajes del pool disponible, sin porcentajes fijos: se buscan
+// los cortes naturales (empezando en 3 grupos y añadiendo hasta que expliquen el 90% de la varianza);
+// el grupo de arriba es «alto», el de abajo «bajo» y los intermedios, «medio». Un mismo modelo por
+// varios CLIs cuenta una sola vez.
+function naturalCutoffs(scores) {
+  const v = [...new Set(scores)];
+  if (!v.length) return { altoMin: Infinity, medioMin: Infinity, groups: 0 };
+  const mean = v.reduce((a, b) => a + b, 0) / v.length;
+  const total = v.reduce((a, b) => a + (b - mean) ** 2, 0);
+  const fit = (g) => total ? 1 - g.reduce((s, x) => { const m = x.reduce((a, b) => a + b, 0) / x.length; return s + x.reduce((a, b) => a + (b - m) ** 2, 0); }, 0) / total : 1;
+  let k = Math.min(3, v.length), groups = naturalBreaks(v, k);
+  while (k < Math.min(6, v.length) && fit(groups) < 0.9) groups = naturalBreaks(v, ++k);
+  const low = (g) => Math.min(...g);
+  const altoMin = low(groups[0]);
+  const medioMin = groups.length >= 3 ? low(groups[groups.length - 2]) : groups.length === 2 ? low(groups[1]) : altoMin;
+  return { altoMin, medioMin, groups: groups.length };
+}
+
+async function rankFromLeaderboard({ altoPct = null, medioPct = null, timeoutMs = 15000, hiveId = "" } = {}) {
   const t0 = Date.now();
   const gid = String(hiveId || "").trim();
   let d = readRunners();
@@ -897,8 +973,12 @@ async function rankFromLeaderboard({ altoPct = DEFAULT_ALTO_PCT, medioPct = DEFA
   const { models, leader } = await fetchLeaderboard({ timeoutMs });
   const bySlug = buildSlugIndex(models);
   const leaderScore = leader.intelligenceIndex;
-  const altoMin = leaderScore * (altoPct / 100);
-  const medioMin = leaderScore * (medioPct / 100);
+  // Porcentajes del líder solo si se piden; si no, cortes naturales del pool (se calculan al final).
+  const fixedPct = altoPct != null || medioPct != null;
+  if (fixedPct) { altoPct ??= DEFAULT_ALTO_PCT; medioPct ??= DEFAULT_MEDIO_PCT; }
+  let altoMin = fixedPct ? leaderScore * (altoPct / 100) : 0;
+  let medioMin = fixedPct ? leaderScore * (medioPct / 100) : 0;
+  const pending = [];
 
   const rankings = {};
   const buckets = { alto: [], medio: [], bajo: [] };
@@ -931,9 +1011,8 @@ async function rankFromLeaderboard({ altoPct = DEFAULT_ALTO_PCT, medioPct = DEFA
         native: match.native,
         ...(variants.length > 1 || variants[0] !== base ? { variants } : {}),
       };
-      const tier = match.rawScore >= altoMin ? "alto" : match.rawScore >= medioMin ? "medio" : "bajo";
       const q = quotaForSpec(d, spec);
-      buckets[tier].push({
+      pending.push({
         spec,
         rawScore: match.rawScore,
         native: match.native,
@@ -941,6 +1020,12 @@ async function rankFromLeaderboard({ altoPct = DEFAULT_ALTO_PCT, medioPct = DEFA
       });
     }
   }
+  let groupsFound = 0;
+  if (!fixedPct) {
+    const nc = naturalCutoffs(pending.map((x) => x.rawScore));
+    altoMin = nc.altoMin; medioMin = nc.medioMin; groupsFound = nc.groups;
+  }
+  for (const x of pending) buckets[x.rawScore >= altoMin - 1e-9 ? "alto" : x.rawScore >= medioMin - 1e-9 ? "medio" : "bajo"].push(x);
 
   const byRank = (a, b) => {
     if (Math.abs(b.rawScore - a.rawScore) >= 0.05) return b.rawScore - a.rawScore;
@@ -967,10 +1052,10 @@ async function rankFromLeaderboard({ altoPct = DEFAULT_ALTO_PCT, medioPct = DEFA
   d.rankingSource = LEADERBOARD_URL;
   d.rankingLeader = { name: leader.name, score: Math.round(leaderScore * 10) / 10 };
   d.rankingCutoffs = {
-    altoPct,
-    medioPct,
-    altoMin: Math.round(altoMin * 10) / 10,
-    medioMin: Math.round(medioMin * 10) / 10,
+    method: fixedPct ? "porcentaje" : "cortes naturales",
+    ...(fixedPct ? { altoPct, medioPct } : { groups: groupsFound }),
+    altoMin: Number.isFinite(altoMin) ? Math.round(altoMin * 10) / 10 : null,
+    medioMin: Number.isFinite(medioMin) ? Math.round(medioMin * 10) / 10 : null,
   };
   writeRunners(d);
 
@@ -1069,7 +1154,7 @@ function setAllTiers(tiersObj, { hiveId = "" } = {}) {
 
 /* ---------- Circuit breaker de cuotas y balanceo ---------- */
 
-const QUOTA_RE = /\b(429|rate[ _-]?limit|too many requests|quota[ _-]?exceeded|usage limit|credit balance|insufficient_quota|overloaded_error|capacity|limit reached|resets? (in|at))\b/i;
+const QUOTA_RE = /\b(429|rate[ _-]?limit\w*|too many requests|quota[ _-]?exceeded|usage[ _-]?limit\w*|credit balance|insufficient_quota|overloaded_error|capacity|limit reached|hit your (?:\S+\s+)?limit|resets? (?:in|at|\d{1,2}(?::\d{2})?\s*(?:am|pm)))\b/i;
 
 function isQuotaError(output, code = 1) {
   if (code === 0) return false;
@@ -1086,9 +1171,28 @@ function parseCooldownMs(output, fallbackMin = 30) {
   }
   const retrySec = txt.match(/retry[- ]after[:\s]+(\d+)/i);
   if (retrySec) return Math.min(Math.max(+retrySec[1] * 1000, 60_000), 24 * 3600 * 1000);
+  // «…when your monthly cycle ends on 12/23/2026» / «resets on 2026-12-23»: límites mensuales (días).
+  const day = txt.match(/\b(?:ends|resets?|renews?)\s+on\s+(\d{1,2})\/(\d{1,2})\/(\d{4})\b/i) || txt.match(/\b(?:ends|resets?|renews?)\s+on\s+(\d{4})-(\d{2})-(\d{2})\b/i);
+  if (day) {
+    const [y, mo, dd] = day[1].length === 4 ? [+day[1], +day[2], +day[3]] : [+day[3], +day[1], +day[2]];
+    const delta = Date.UTC(y, mo - 1, dd, 23, 59) - Date.now();
+    if (delta > 60_000 && delta < 32 * 24 * 3600 * 1000) return delta;
+  }
   const iso = txt.match(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2})?(?:\.\d+)?Z/);
   if (iso) {
     const delta = Date.parse(iso[0]) - Date.now();
+    if (delta > 30_000 && delta < 24 * 3600 * 1000) return delta;
+  }
+  // "resets 4:40am (UTC)" / "resets at 11pm UTC" (Claude Code 5h limit)
+  const utcClock = txt.match(/\bresets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)\s*\(?utc\)?/i);
+  if (utcClock) {
+    let h = parseInt(utcClock[1], 10) % 12;
+    if (utcClock[3].toLowerCase() === "pm") h += 12;
+    const m = parseInt(utcClock[2] || "0", 10);
+    const now = new Date();
+    let target = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), h, m);
+    if (target <= Date.now()) target += 24 * 3600 * 1000;
+    const delta = target - Date.now();
     if (delta > 30_000 && delta < 24 * 3600 * 1000) return delta;
   }
   return Math.max(1, fallbackMin) * 60 * 1000;
@@ -1107,6 +1211,7 @@ function markCooldown(spec, { reason = "rate_limit", minutes = null, output = ""
   const ms = minutes != null ? Math.max(1, Number(minutes)) * 60 * 1000 : parseCooldownMs(output, 30);
   st.status = "cooldown";
   st.cooldownUntil = new Date(Date.now() + ms).toISOString();
+  if (reason === "quota") learnQuotaExhausted(d, key, output, ms > 24 * 3600 * 1000 ? st.cooldownUntil : "");
   st.reason = reason;
   st.failures = (st.failures || 0) + 1;
   writeRunners(d);
@@ -1136,8 +1241,12 @@ function markRunResult(spec, { ok, durationMs }) {
 
 // Entre los modelos a menos de este % del mejor disponible del nivel, reparte por carga de CLI.
 const SPREAD_PCT = 10;
+// Intérpretes a la vez por CLI (una cuenta): más allá, la cuenta se agota antes y da más 429.
+const MAX_PER_CLI = Number(process.env.PLANNER_MAX_PER_CLI) || 3;
+// Las tareas largas piden este margen en las ventanas cortas (5h) para no cortarse a la mitad.
+const LONG_TASK_MIN_5H = 30;
 
-function runnerEligible(d, cliMap, p, { excluded, threshold }) {
+function runnerEligible(d, cliMap, p, { excluded, threshold, long = false }) {
   if (excluded.has(p.spec)) return false;
   const cli = cliMap.get(p.cli);
   if (!cli || cli.auth === false) return false;
@@ -1147,15 +1256,19 @@ function runnerEligible(d, cliMap, p, { excluded, threshold }) {
   if (st && st.status === "cooldown" && st.cooldownUntil && Date.parse(st.cooldownUntil) > Date.now()) return false;
   const q = quotaForSpec(d, p.spec);
   if (q && !q.payAsYouGo && q.remainingPct < threshold) return false;
+  if (long && q && !q.payAsYouGo && (q.windows || []).some((w) => /^5h$/.test(w.window) && !w.payAsYouGo && typeof w.remainingPct === "number" && w.remainingPct < LONG_TASK_MIN_5H)) return false;
   return true;
 }
 
 // Elige a quién mandar una tarjeta.
 // 1. Si la tarjeta trae modelos preferidos (los elige el compositor), el primero de ellos con cuota.
-// 2. Si no, en su nivel (y si no hay nadie con cuota, en los superiores; nunca en uno inferior):
-//    entre los modelos a menos de SPREAD_PCT % del mejor con cuota, el del CLI con menos intérpretes
-//    corriendo; si empatan, el de más cuota; si sigue el empate, el mejor del ranking.
-function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = false, inFlight = {}, minQuotaPct = null, hiveId = "", prefer = [], spread = true } = {}) {
+// 2. Si no, entre los modelos a menos de SPREAD_PCT % del mejor con cuota de su nivel, el del CLI con
+//    menos intérpretes corriendo (si empatan, el de más cuota; luego el mejor del ranking), sin pasar
+//    de MAX_PER_CLI por CLI. Si su nivel no tiene ninguno así, prueba igual en los niveles superiores
+//    (nunca en uno inferior) y, si tampoco, cualquier modelo de su nivel. Las tareas largas piden
+//    además LONG_TASK_MIN_5H % en la ventana de 5 h. Si nada cumple, relaja el tope y el margen
+//    antes de dejar la tarjeta esperando.
+function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = false, inFlight = {}, minQuotaPct = null, hiveId = "", prefer = [], spread = true, long = false, sameModelAs = "" } = {}) {
   const d = readRunners();
   if (expireCooldowns(d)) writeRunners(d);
   const cliMap = new Map(d.clis.map((c) => [c.id, c]));
@@ -1167,29 +1280,71 @@ function pickRunner(tier, { exclude = [], excludeClis = [], allowFallbackTier = 
   const cliLoad = (cliId) => Object.entries(inFlight).reduce((n, [spec, k]) => n + (parseSpec(spec).cli === cliId ? k : 0), 0);
   const quotaPct = (spec) => { const q = quotaForSpec(d, spec); return !q ? 50 : q.payAsYouGo ? 100 : q.remainingPct; };
   const result = (p, t, extra = {}) => ({ ...p, tier: t, cliObj: cliMap.get(p.cli), quota: quotaForSpec(d, p.spec), ranking: d.rankings?.[p.spec] || null, ...extra });
-  const opts = { excluded, threshold };
+  const opts = { excluded, threshold, long };
   // Si algún CLI se quedó sin cuota a mitad de esta tarjeta, prioriza otro CLI.
   const avoidExhausted = (list) => { const other = exclClis.size ? list.filter((p) => !exclClis.has(p.cli)) : list; return other.length ? other : list; };
 
-  const preferred = avoidExhausted(prefer.map((raw) => parseSpec(raw)).filter((p) => runnerEligible(d, cliMap, p, opts)));
+  const preferred = avoidExhausted(prefer.map((raw) => parseSpec(raw)).filter((p) => runnerEligible(d, cliMap, p, { ...opts, long: false })));
   if (preferred.length) return result(preferred[0], tierOf(preferred[0].spec) || tier, { preferred: true });
+
+  // Relevo sin lista del compositor: primero el mismo modelo por otro CLI (otra cuenta con cuota),
+  // para que quien sigue piense igual que el anterior. El ranking identifica el modelo en todos los CLIs.
+  const slug = sameModelAs ? d.rankings?.[parseSpec(sameModelAs).spec]?.slug : "";
+  if (slug) {
+    const all = [...new Set(TIERS.flatMap((t) => tiers[t] || []))].map((raw) => parseSpec(raw));
+    const same = avoidExhausted(all.filter((p) => p.spec !== parseSpec(sameModelAs).spec && d.rankings?.[p.spec]?.slug === slug && runnerEligible(d, cliMap, p, { ...opts, long: false })));
+    const ranked = same.map((p) => ({ p, load: cliLoad(p.cli), q: quotaPct(p.spec) }))
+      .sort((a, b) => (a.load >= MAX_PER_CLI) - (b.load >= MAX_PER_CLI) || a.load - b.load || b.q - a.q);
+    if (ranked.length) return result(ranked[0].p, tierOf(ranked[0].p.spec) || tier, { sameModel: true });
+  }
 
   const order = allowFallbackTier
     ? (tier === "bajo" ? ["bajo", "medio", "alto"] : tier === "medio" ? ["medio", "alto"] : ["alto"])
     : [tier];
-  for (const t of order) {
-    // tiers[t] ya viene ordenado por ranking (#1, #2, #3…).
-    const pool = avoidExhausted((tiers[t] || []).map((raw) => parseSpec(raw)).filter((p) => runnerEligible(d, cliMap, p, opts)));
-    if (!pool.length) continue;
-    if (!spread || pool.length === 1) return result(pool[0], t);
-    const score = (p) => d.rankings?.[p.spec]?.score;
-    const top = score(pool[0]);
+  const score = (p) => d.rankings?.[p.spec]?.score;
+  // mode "near": solo los cercanos al mejor del nivel; "any": cualquiera del nivel.
+  // En un relevo, «cercano» se mide contra el modelo al que se releva, para no bajar de calidad a mitad de tarea.
+  const refScore = sameModelAs ? d.rankings?.[parseSpec(sameModelAs).spec]?.score : undefined;
+  const choose = (pool, mode) => {
+    const poolTop = score(pool[0]);
+    const top = typeof refScore === "number" && typeof poolTop === "number" ? Math.max(refScore, poolTop) : poolTop;
     const near = typeof top === "number"
-      ? pool.filter((p, i) => i === 0 || (typeof score(p) === "number" && score(p) >= top * (1 - SPREAD_PCT / 100)))
+      ? pool.filter((p, i) => (i === 0 && top === poolTop) || (typeof score(p) === "number" && score(p) >= top * (1 - SPREAD_PCT / 100)))
       : pool.slice(0, 3);
-    const ranked = near.map((p, i) => ({ p, i, load: cliLoad(p.cli), q: quotaPct(p.spec) }))
-      .sort((a, b) => a.load - b.load || b.q - a.q || a.i - b.i);
-    return result(ranked[0].p, t);
+    const list = (mode === "near" ? near : pool).filter((p) => !capped || cliLoad(p.cli) < MAX_PER_CLI);
+    return list.map((p) => ({ p, i: pool.indexOf(p), load: cliLoad(p.cli), q: quotaPct(p.spec) }))
+      .sort((a, b) => a.load - b.load || b.q - a.q || a.i - b.i)[0]?.p;
+  };
+  // De más a menos exigente: tope por CLI y margen para tareas largas → solo tope → solo margen → nada.
+  // Así la tarjeta nunca se queda esperando por estas preferencias.
+  let capped = spread;
+  const passes = [[true, long], [true, false], [false, long], [false, false]].filter(([c, l], i, all) =>
+    (spread || !c) && (long || !l) && all.findIndex(([c2, l2]) => c2 === c && l2 === l) === i);
+  for (const [cap, lng] of passes) {
+    capped = cap;
+    const o = { ...opts, long: lng };
+    // Primero un modelo cercano al mejor en su nivel o en los superiores; solo después uno más flojo de su nivel.
+    for (const mode of spread ? ["near", "any"] : ["near"]) {
+      for (const t of mode === "near" ? order : [tier]) {
+        // tiers[t] ya viene ordenado por ranking (#1, #2, #3…).
+        const pool = avoidExhausted((tiers[t] || []).map((raw) => parseSpec(raw)).filter((p) => runnerEligible(d, cliMap, p, o)));
+        if (!pool.length) continue;
+        if (!spread) return result(pool[0], t);
+        // Un corte entre niveles puede caer entre modelos casi iguales: en «near» también cuentan los de
+        // niveles inferiores que estén dentro del margen del mejor (choose() filtra por puntaje).
+        if (mode === "near") {
+          const seen = new Set(pool.map((p) => p.spec));
+          for (const lt of TIERS.slice(TIERS.indexOf(t) + 1))
+            for (const raw of tiers[lt] || []) {
+              const p = parseSpec(raw);
+              if (!seen.has(p.spec) && runnerEligible(d, cliMap, p, o)) { seen.add(p.spec); pool.push(p); }
+            }
+          pool.splice(0, pool.length, ...avoidExhausted(pool));
+        }
+        const pick = choose(pool, mode);
+        if (pick) return result(pick, t);
+      }
+    }
   }
   return null;
 }
@@ -1319,7 +1474,7 @@ function formatSummary(d, { raw = false, hiveId = "" } = {}) {
   const grpInfo = hiveId ? ` · grupo ${hiveId}` : "";
   lines.push(`# Runners${grpInfo} · escaneado ${(d.scannedAt || "nunca").slice(0, 16).replace("T", " ")} · cuotas ${(d.quotaCheckedAt || "nunca").slice(11, 16) || "nunca"}${rankInfo} · ${d.clis.length} CLIs, ${totalModels} modelos · cuota mín ${threshold}%`);
   if (d.rankingLeader && d.rankingCutoffs) {
-    lines.push(`  Artificial Analysis · líder ${d.rankingLeader.name} (${d.rankingLeader.score}) · alto ≥${d.rankingCutoffs.altoMin} · medio ≥${d.rankingCutoffs.medioMin}`);
+    lines.push(`  Artificial Analysis · líder ${d.rankingLeader.name} (${d.rankingLeader.score}) · alto ≥${d.rankingCutoffs.altoMin} · medio ≥${d.rankingCutoffs.medioMin}${d.rankingCutoffs.method === "cortes naturales" ? " (cortes naturales del pool)" : ""}`);
   }
 
   if (!classified && totalModels > 0) {
@@ -1421,7 +1576,7 @@ if (require.main === module) {
 module.exports = {
   RUNNERS_FILE, DEFAULT_MIN_QUOTA_PCT, LEADERBOARD_URL, DEFAULT_ALTO_PCT, DEFAULT_MEDIO_PCT,
   scan, refreshQuotas, quotaForSpec, unclassifiedReport, ingestQuotaFromOutput, storeCliQuota,
-  fetchLeaderboard, rankFromLeaderboard, isNativeCliForModel, matchModelToLeaderboard,
+  fetchLeaderboard, rankFromLeaderboard, naturalCutoffs, isNativeCliForModel, matchModelToLeaderboard,
   readRunners, writeRunners, getTiersForGroup, isClassifiedForGroup, initGroupTiers, deleteGroupTiers,
   parseSpec, setTier, setAllTiers,
   isQuotaError, parseCooldownMs, markCooldown, markReady, markRunResult, pickRunner, poolSummary,
