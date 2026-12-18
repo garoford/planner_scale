@@ -284,7 +284,8 @@ function parseGrokUsage(stdout) {
 function parseAgyUsage(out) {
   const quota = [];
   for (const raw of stripAnsi(out).split(/\r?\n/)) {
-    const m = raw.trim().match(/^(.+?)\s+(Weekly|Five Hour)\s+Limit Remaining\s+(\d+%)\s+(.+)$/i);
+    // La fecha de reinicio falta cuando la ventana está entera («… Limit Remaining 100%»).
+    const m = raw.trim().match(/^(.+?)\s+(Weekly|Five Hour)\s+Limit Remaining\s+(\d+)%\s*(\S*)$/i);
     if (m) {
       quota.push({
         group: m[1].trim(),
@@ -560,24 +561,33 @@ function windowName(mins) {
 
 const epochIso = (sec) => (typeof sec === "number" && sec > 0 ? new Date(sec * 1000).toISOString() : "");
 
+// Codex puede tener varios límites: el general («codex») y otros propios de un modelo
+// (normalModelSlug). Cada uno es un grupo; el general cubre a los modelos sin límite propio.
 function parseCodexRateLimits(result) {
-  const rl = result?.rateLimits;
-  if (!rl) return [];
+  const main = result?.rateLimits;
+  if (!main) return [];
+  const byId = result.rateLimitsByLimitId && typeof result.rateLimitsByLimitId === "object" ? result.rateLimitsByLimitId : {};
+  const limits = Object.keys(byId).length ? Object.values(byId) : [main];
   const quota = [];
-  for (const w of [rl.primary, rl.secondary]) {
-    if (!w || typeof w.usedPercent !== "number") continue;
-    quota.push({
-      group: rl.planType ? `Plan ${rl.planType}` : "Codex",
-      window: windowName(w.windowDurationMins),
-      remainingPct: Math.max(0, Math.round((100 - w.usedPercent) * 10) / 10),
-      usedPct: w.usedPercent,
-      resetAt: epochIso(w.resetsAt),
-    });
+  for (const rl of limits) {
+    const general = !rl.normalModelSlug;
+    const group = general ? (rl.planType || main.planType ? `Plan ${rl.planType || main.planType}` : "Codex") : (rl.limitName || rl.normalModelSlug);
+    for (const w of [rl.primary, rl.secondary]) {
+      if (!w || typeof w.usedPercent !== "number") continue;
+      quota.push({
+        group,
+        window: windowName(w.windowDurationMins),
+        remainingPct: rl.rateLimitReachedType ? 0 : Math.max(0, Math.round((100 - w.usedPercent) * 10) / 10),
+        usedPct: w.usedPercent,
+        resetAt: epochIso(w.resetsAt),
+        ...(general ? {} : { match: `^${escRe(rl.normalModelSlug)}` }),
+      });
+    }
   }
-  // Límite alcanzado: lo que diga el porcentaje, no hay cuota hasta el reset.
-  if (rl.rateLimitReachedType) for (const q of quota) q.remainingPct = 0;
   return quota;
 }
+
+const escRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 // Claude Code solo informa la cuota dentro de una respuesta (evento rate_limit_event de stream-json).
 // Se lee de la salida de cualquier llamada y, si no hay ninguna reciente, con una consulta mínima a haiku.
@@ -593,12 +603,16 @@ function parseClaudeRateLimit(text) {
   for (const [key, w] of Object.entries(wins)) {
     if (!w || typeof w.utilization !== "number") continue;
     const used = Math.round(w.utilization * 1000) / 10;
+    // «seven_day_opus»: límite semanal solo de Opus; se aplica a ese modelo, no a los demás.
+    const only = key.match(/^(five_hour|seven_day)_([a-z]+)$/);
+    const base = only ? only[1] : key;
     quota.push({
-      group: "Claude",
-      window: key === "five_hour" ? "5h" : key === "seven_day" ? "semanal" : key.replace(/_/g, " "),
+      group: only ? only[2][0].toUpperCase() + only[2].slice(1) : "Claude",
+      window: base === "five_hour" ? "5h" : base === "seven_day" ? "semanal" : key.replace(/_/g, " "),
       remainingPct: w.status === "rejected" ? 0 : Math.max(0, Math.round((100 - used) * 10) / 10),
       usedPct: used,
       resetAt: epochIso(w.resetsAt),
+      ...(only ? { match: only[2] } : {}),
     });
   }
   if (!quota.length && info.status) {
@@ -678,13 +692,14 @@ function ingestQuotaFromOutput(cliId, text) {
 
 // Consulta cuotas/usage de los CLIs instalados. Cada CLI tiene su propia antigüedad máxima,
 // así que llamarla a menudo solo pregunta a los que tienen el dato viejo.
-async function refreshQuotas({ force = false, maxAgeMs = null } = {}) {
+async function refreshQuotas({ force = false, maxAgeMs = null, only = null } = {}) {
   const d = readRunners();
   if (!d.clis.length) return d;
   const t0 = Date.now();
   const due = d.clis.filter((c) => {
     if (c.auth === false) return false;
     if (force) return true;
+    if (only) return only(c);
     const age = maxAgeMs ?? QUOTA_MAX_AGE_MS[c.id] ?? QUOTA_MAX_AGE_MS.default;
     return !c.quotaAt || Date.now() - Date.parse(c.quotaAt) >= age;
   });
@@ -708,22 +723,65 @@ async function refreshQuotas({ force = false, maxAgeMs = null } = {}) {
   return writeRunners(fresh);
 }
 
+// Grupos de cuota: cada CLI separa sus modelos propios de los de terceros, y algunos tienen
+// límites de un solo modelo. Esta es la única regla de qué ventana vale para qué modelo.
+//   grok:   «Modelos Grok» (propios) y «Modelos de terceros», los dos mensuales.
+//   agy:    «Gemini Models» (propios) y «Claude and GPT models» (terceros), 5h + semanal.
+//   codex:  el plan (todos) y límites de un modelo (match); claude: igual (p. ej. Opus semanal).
+function quotaGroupOf(cli, model, groupName) {
+  if (cli === "grok") return isGrokNative(model) ? GROK_NATIVE_GROUP : GROK_OTHER_GROUP;
+  if (cli === "agy") {
+    const isGem = /gemini/i.test(model);
+    return isGem ? /gemini/i.test(groupName) : !/gemini/i.test(groupName);
+  }
+  return null;
+}
+
+function quotaApplies(cli, model, q) {
+  if (q.match) { try { return new RegExp(q.match, "i").test(String(model || "")); } catch { return false; } }
+  const g = quotaGroupOf(cli, model, q.group);
+  if (typeof g === "string") return q.group === g;
+  if (typeof g === "boolean") return g;
+  return true;
+}
+
+// Propios o terceros, para mostrarlo: el CLI es del mismo proveedor que el modelo.
+function quotaScope(cli, group) {
+  if (cli === "grok") return group === GROK_NATIVE_GROUP ? "propios" : "terceros";
+  if (cli === "agy") return /gemini/i.test(group) ? "propios" : "terceros";
+  return "propios";
+}
+
+const QUOTA_LABEL = { [GROK_NATIVE_GROUP]: "Grok", [GROK_OTHER_GROUP]: "Terceros", "Gemini Models": "Gemini", "Claude and GPT models": "Claude y GPT" };
+
+// Resumen por CLI para la página: grupos con sus ventanas y cuántos modelos cubre cada uno.
+// Los grupos que el CLI no informa (terceros de grok) salen igual, sin ventanas, para que se vea.
+function quotaSummary(d) {
+  return (d.clis || []).filter((c) => c.auth !== false).map((c) => {
+    const groups = new Map();
+    const add = (name) => {
+      if (!groups.has(name)) groups.set(name, { group: name, label: QUOTA_LABEL[name] || name, scope: quotaScope(c.id, name), windows: [], models: 0 });
+      return groups.get(name);
+    };
+    if (c.id === "grok") { add(GROK_NATIVE_GROUP); if ((c.models || []).some((m) => !isGrokNative(m) && m !== "default")) add(GROK_OTHER_GROUP); }
+    for (const q of c.quota || []) {
+      if (q.learned && q.resetAt && Date.parse(q.resetAt) <= Date.now()) continue;
+      add(q.group).windows.push({ window: q.window, remainingPct: q.remainingPct, resetAt: q.resetAt || "", ...(q.learned ? { learned: true } : {}), ...(q.payAsYouGo ? { payAsYouGo: true } : {}) });
+    }
+    for (const m of c.models || []) {
+      for (const g of groups.values()) if (quotaApplies(c.id, m, { group: g.group, match: (c.quota || []).find((q) => q.group === g.group)?.match })) g.models++;
+    }
+    return { cli: c.id, name: c.name, quotaAt: c.quotaAt || "", groups: [...groups.values()] };
+  });
+}
+
 // Calcula la cuota restante aplicable a un spec concreto (<cli>:<modelo>).
 function quotaForSpec(d, spec) {
   const { cli, model } = parseSpec(spec);
   const c = (d.clis || []).find((x) => x.id === cli);
   if (!c || !Array.isArray(c.quota) || !c.quota.length) return null;
-  let relevant = c.quota;
-  if (cli === "grok") {
-    const group = isGrokNative(model) ? GROK_NATIVE_GROUP : GROK_OTHER_GROUP;
-    relevant = c.quota.filter((q) => q.group === group);
-    if (!relevant.length) return null;
-  } else if (cli === "agy") {
-    const isGem = /gemini/i.test(model);
-    const isClaudeGpt = /claude|gpt/i.test(model);
-    const filtered = c.quota.filter((q) => (isGem ? /gemini/i.test(q.group) : isClaudeGpt ? /claude|gpt/i.test(q.group) : true));
-    if (filtered.length) relevant = filtered;
-  }
+  const relevant = c.quota.filter((q) => quotaApplies(cli, model, q) && !(q.learned && q.resetAt && Date.parse(q.resetAt) <= Date.now()));
+  if (!relevant.length) return null;
   // Si el plan tiene pay-as-you-go habilitado, no bloquea por cuota mensual
   const blocking = relevant.filter((q) => !q.payAsYouGo && typeof q.remainingPct === "number");
   if (!blocking.length) return { remainingPct: 100, payAsYouGo: true, windows: relevant };
@@ -1211,11 +1269,15 @@ function markCooldown(spec, { reason = "rate_limit", minutes = null, output = ""
   const ms = minutes != null ? Math.max(1, Number(minutes)) * 60 * 1000 : parseCooldownMs(output, 30);
   st.status = "cooldown";
   st.cooldownUntil = new Date(Date.now() + ms).toISOString();
-  if (reason === "quota") learnQuotaExhausted(d, key, output, ms > 24 * 3600 * 1000 ? st.cooldownUntil : "");
+  if (reason === "quota" && learnQuotaExhausted(d, key, output, ms > 24 * 3600 * 1000 ? st.cooldownUntil : "")) {
+    // Grok no se reinicia cada 5h: la cuota del grupo vuelve en el ciclo mensual.
+    const g = quotaForSpec(d, key);
+    if (g?.resetAt && Date.parse(g.resetAt) > Date.parse(st.cooldownUntil)) st.cooldownUntil = new Date(Date.parse(g.resetAt)).toISOString();
+  }
   st.reason = reason;
   st.failures = (st.failures || 0) + 1;
   writeRunners(d);
-  return { spec: key, cooldownUntil: st.cooldownUntil, minutes: Math.round(ms / 60000) };
+  return { spec: key, cooldownUntil: st.cooldownUntil, minutes: Math.round((Date.parse(st.cooldownUntil) - Date.now()) / 60000) };
 }
 
 function markReady(spec) {
@@ -1575,7 +1637,7 @@ if (require.main === module) {
 
 module.exports = {
   RUNNERS_FILE, DEFAULT_MIN_QUOTA_PCT, LEADERBOARD_URL, DEFAULT_ALTO_PCT, DEFAULT_MEDIO_PCT,
-  scan, refreshQuotas, quotaForSpec, unclassifiedReport, ingestQuotaFromOutput, storeCliQuota,
+  scan, refreshQuotas, quotaForSpec, quotaSummary, unclassifiedReport, ingestQuotaFromOutput, storeCliQuota,
   fetchLeaderboard, rankFromLeaderboard, naturalCutoffs, isNativeCliForModel, matchModelToLeaderboard,
   readRunners, writeRunners, getTiersForGroup, isClassifiedForGroup, initGroupTiers, deleteGroupTiers,
   parseSpec, setTier, setAllTiers,

@@ -366,21 +366,25 @@ async function runSwarm(opts = {}) {
 
   // Cuota en vivo: mientras corre la orquestación se vuelve a preguntar a cada CLI
   // (cada uno con su propia antigüedad máxima) y se avisa en el muro cuando uno se agota o vuelve.
-  const quotaLow = new Map(); // cliId -> boolean
+  // Cada grupo de cuota va por separado: que se agoten los modelos de terceros de grok no frena a los propios.
+  const quotaLow = new Map(); // "cli · grupo" -> boolean
   const checkQuotaCrossings = (d) => {
     const thr = minQuotaPct ?? d.minQuotaPct ?? runners.DEFAULT_MIN_QUOTA_PCT;
-    for (const c of d.clis || []) {
-      const blocking = (c.quota || []).filter((q) => !q.payAsYouGo && typeof q.remainingPct === "number");
-      if (!blocking.length) continue;
-      const min = blocking.reduce((a, b) => (b.remainingPct < a.remainingPct ? b : a));
-      const low = min.remainingPct < thr;
-      const was = quotaLow.get(c.id);
-      quotaLow.set(c.id, low);
-      if (was === undefined || was === low) continue;
-      const reset = min.resetAt ? ` · vuelve ${String(min.resetAt).replace("T", " ").slice(0, 16)}` : "";
-      appendBoard({ kind: "quota", runner: c.id, hiveId, msg: low
-        ? `${c.id} bajó a ${min.remainingPct}% (${min.window}); deja de recibir tarjetas${reset}`
-        : `${c.id} recuperó cuota (${min.remainingPct}% ${min.window}); vuelve a recibir tarjetas` });
+    for (const c of runners.quotaSummary(d)) {
+      for (const g of c.groups) {
+        const blocking = g.windows.filter((q) => !q.payAsYouGo && typeof q.remainingPct === "number");
+        if (!blocking.length) continue;
+        const min = blocking.reduce((a, b) => (b.remainingPct < a.remainingPct ? b : a));
+        const low = min.remainingPct < thr;
+        const key = c.groups.length > 1 ? `${c.cli} · ${g.label}` : c.cli;
+        const was = quotaLow.get(key);
+        quotaLow.set(key, low);
+        if (was === undefined || was === low) continue;
+        const reset = min.resetAt ? ` · vuelve ${String(min.resetAt).replace("T", " ").slice(0, 16)}` : "";
+        appendBoard({ kind: "quota", runner: c.cli, hiveId, msg: low
+          ? `${key} bajó a ${min.remainingPct}% (${min.window}); deja de recibir tarjetas${reset}`
+          : `${key} recuperó cuota (${min.remainingPct}% ${min.window}); vuelve a recibir tarjetas` });
+      }
     }
   };
   checkQuotaCrossings(rData);

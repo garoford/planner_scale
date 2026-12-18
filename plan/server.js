@@ -81,6 +81,20 @@ fs.watch(DATA_DIR, (_, file) => { if (!file || String(file).startsWith("board.js
 scheduleNotices();
 setInterval(() => { for (const res of clients) res.write(": ping\n\n"); }, 25000);
 
+// Cuotas en vivo mientras haya una página abierta. Cada CLI tiene su propia antigüedad máxima
+// (las consultas gratuitas, cada minuto); Claude gasta una llamada mínima, así que aquí espera 15 min
+// salvo que un trabajador ya la haya traído. Al escribir runners.json, fs.watch avisa a la página.
+const QUOTA_POLL_MS = 60 * 1000;
+let quotaPolling = false;
+setInterval(() => {
+  if (!clients.size || quotaPolling) return;
+  const r = runners.readRunners();
+  const stale = (c) => !c.quotaAt || Date.now() - Date.parse(c.quotaAt) >= (c.id === "claude" ? 15 * 60 * 1000 : QUOTA_POLL_MS);
+  if (!(r.clis || []).some((c) => c.auth !== false && stale(c))) return;
+  quotaPolling = true;
+  runners.refreshQuotas({ only: (c) => stale(c) }).catch(() => {}).finally(() => { quotaPolling = false; });
+}, QUOTA_POLL_MS).unref();
+
 const MAX_LOG_TAIL = 256 * 1024;
 const stripAnsi = (s) => String(s || "").replace(/\x1b\[[0-9;?]*[ -/]*[@-~]/g, "").replace(/\x1b\][^\x07]*\x07/g, "");
 
@@ -151,17 +165,19 @@ function swarmPayload(requestedHiveId = "") {
   const effectiveTiers = runners.getTiersForGroup(r, hiveId);
   const effectiveClassified = runners.isClassifiedForGroup(r, hiveId);
   const dbg = readDebug({ limit: 0, hiveId });
+  // Cuota de cada modelo conocido (no solo los clasificados): la usa también el selector del chat.
   const quotaBySpec = {};
-  for (const t of ["alto", "medio", "bajo"]) {
-    for (const spec of effectiveTiers[t] || []) {
-      const q = runners.quotaForSpec(r, spec);
-      if (q) quotaBySpec[spec] = q;
-    }
+  const specs = new Set(["alto", "medio", "bajo"].flatMap((t) => effectiveTiers[t] || []));
+  for (const c of r.clis || []) for (const m of c.models || []) specs.add(`${c.id}:${m}`);
+  for (const spec of specs) {
+    const q = runners.quotaForSpec(r, spec);
+    if (q) quotaBySpec[spec] = { remainingPct: q.remainingPct, window: q.window || "", group: q.group || "", resetAt: q.resetAt || "", ...(q.payAsYouGo ? { payAsYouGo: true } : {}) };
   }
   return {
     hiveId,
     runners: { ...r, tiers: effectiveTiers, classified: effectiveClassified },
     quotaBySpec,
+    quotaSummary: runners.quotaSummary(r),
     unclassified: runners.unclassifiedReport(r, { hiveId }),
     board: readBoard({ limit: 80, hiveId }),
     holds: activeHolds(null, { hiveId }),

@@ -703,7 +703,38 @@ main[data-w="s"] .swarm-bar { grid-template-columns: minmax(0, 1fr); }
 .worker-meta { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
 .recent-terms { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12.5px; color: var(--ink-2); }
 .recent-terms .btn.sm { height: 28px; padding: 0 9px; font-size: 12.5px; }
-.cli-quota { display: flex; flex-wrap: wrap; gap: 6px 12px; font-size: 12px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+/* Cuotas: una tarjeta por CLI, un bloque por grupo (propios / terceros / límites de un modelo).
+   La barra da la lectura rápida; el número y la fecha dicen lo exacto. El tono sale del mínimo de Orquestación. */
+.swarm-grid > [aria-label="Cuotas"] { grid-column: 1 / -1; }
+.q-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+.q-cli { display: grid; gap: 10px; align-content: start; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); min-width: 0; }
+.q-cli-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; font-size: 13px; font-weight: 650; }
+.q-cli-top .q-age { font-size: 11.5px; font-weight: 500; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.q-grp { display: grid; gap: 4px; }
+.q-grp + .q-grp { padding-top: 8px; border-top: 1px dashed var(--line); }
+.q-grp-top { display: flex; align-items: baseline; gap: 6px; font-size: 12.5px; }
+.q-grp-top strong { font-weight: 600; }
+.q-grp-top span { font-size: 11.5px; color: var(--ink-3); }
+.q-win { display: grid; grid-template-columns: 52px minmax(40px, 1fr) 40px; align-items: center; gap: 2px 8px; font-size: 12px; font-variant-numeric: tabular-nums; color: var(--ink-2); }
+.q-win .q-pct { text-align: right; font-weight: 600; color: var(--ink); }
+.q-win .q-reset { grid-column: 2 / -1; font-size: 11.5px; color: var(--ink-3); }
+.q-bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; }
+.q-bar i { display: block; height: 100%; border-radius: inherit; background: var(--ok); }
+.q-win[data-tone="warn"] .q-bar i { background: var(--warn); }
+.q-win[data-tone="bad"] .q-bar i { background: var(--danger); }
+.q-win[data-tone="warn"] .q-pct { color: var(--warn-ink); }
+.q-win[data-tone="bad"] .q-pct { color: var(--danger-ink); }
+.q-none { margin: 0; font-size: 12px; line-height: 1.45; color: var(--ink-2); text-wrap: pretty; }
+.q-none.is-bad { color: var(--danger-ink); }
+/* Selector del chat: cuota del modelo a la derecha y resumen de grupos bajo el nombre del CLI */
+.q-tag { font-size: 11.5px; font-variant-numeric: tabular-nums; color: var(--ink-3); white-space: nowrap; }
+.q-tag[data-tone="warn"] { color: var(--warn-ink); font-weight: 600; }
+.q-tag[data-tone="bad"] { color: var(--danger-ink); font-weight: 600; }
+.sl-qsum { display: block; padding: 0 9px 4px; font-size: 11.5px; line-height: 1.4; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.sl-qsum:empty { display: none; }
+#chat-model::part(listbox) { width: min(300px, calc(100vw - 24px)); min-width: 100%; }
+#chat-model sl-option::part(label) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#chat-model sl-option::part(suffix) { padding-left: 10px; }
 
 /* Modal de terminal en vivo por agente */
 dialog.term-dlg {
@@ -2006,6 +2037,13 @@ const LS = "planner";
 const VIEWS = ["board", "roadmap", "flujos", "orquestacion", "historial"];
 const TIME_FMT = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 const fmtTime = (iso) => { try { return TIME_FMT.format(new Date(iso)); } catch { return ""; } };
+const DAY_FMT = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+// Hora si es hoy; día y hora si no (las cuotas mensuales o semanales vuelven otro día).
+const fmtWhen = (iso) => {
+  const d = new Date(iso);
+  if (!iso || isNaN(d)) return "";
+  return d.toDateString() === new Date().toDateString() ? TIME_FMT.format(d) : DAY_FMT.format(d);
+};
 
 let fsel = null, editing = false;
 let S = null, SW = null, swLoading = false, swError = "", swScanning = false, swQuoting = false, swRanking = false, swPlan = "", swHive = "", swMax = 3, swTest = "", swAllowUnscoped = false, dbgFilter = "all";
@@ -2146,6 +2184,7 @@ async function loadSwarm(showLoading = true) {
     SW = await r.json();
     swError = "";
     if (SW?.hiveId) swHive = SW.hiveId;
+    paintModelQuota();
     // Si en este proyecto nunca se buscaron los CLIs, se buscan una vez solos (el selector del chat los necesita)
     if (!SW?.runners?.scannedAt && !autoScanTried) { autoScanTried = true; setTimeout(() => scanClis(true), 0); }
   } catch (e) {
@@ -3657,9 +3696,9 @@ function swarmHTML() {
       const rk = rkMap[spec];
       const lowQ = q && !q.payAsYouGo && q.remainingPct < minQ;
       const cd = info.status === "cooldown" && info.cooldownUntil && Date.parse(info.cooldownUntil) > Date.now();
-      const statusText = cd ? `Sin cuota hasta ${fmtTime(info.cooldownUntil)}`
-        : lowQ ? `Cuota baja (${q.remainingPct}% < ${minQ}%)`
-        : `Listo${q ? " · " + q.remainingPct + "%" : ""}${info.runs ? " · " + info.runs + " usos" : ""}`;
+      const statusText = cd ? `Sin cuota hasta ${fmtWhen(info.cooldownUntil)}`
+        : lowQ ? `Cuota baja (${Math.round(q.remainingPct)}% ${qWin(q.window)} < ${minQ}%)`
+        : `Listo${q ? " · " + (q.payAsYouGo ? "pago por uso" : Math.round(q.remainingPct) + "% " + qWin(q.window)) : ""}${info.runs ? " · " + info.runs + " usos" : ""}`;
       return `<div class="runner-row">
         <span class="runner-pos">#${idx + 1}</span>
         <span class="runner-spec" translate="no">${esc(spec)}</span>
@@ -3726,6 +3765,17 @@ function swarmHTML() {
       ? `<div class="recent-terms"><span>Terminales recientes</span>${recentLogs.map((l) => `<button class="btn sm" type="button" data-hive="${esc(l.hiveId)}" data-term="${esc(l.cardId)}">${I.term}#${esc(l.cardId)}</button>`).join("")}</div>`
       : ""}
   </section>`;
+
+  const quotaSec = (SW?.quotaSummary || []).length ? `<section class="swarm-sec" aria-label="Cuotas">
+    <div class="swarm-head">
+      <h2>Cuotas</h2>
+      <span class="swarm-sub">Se actualizan solas cada minuto con la página abierta · mínimo para recibir tarjetas: ${minQ}%</span>
+    </div>
+    <div class="q-grid">${SW.quotaSummary.map((c) => `<div class="q-cli">
+      <div class="q-cli-top"><span translate="no">${esc(c.name)}</span>${c.quotaAt ? `<span class="q-age">consultada ${fmtTime(c.quotaAt)}</span>` : ""}</div>
+      ${c.groups.length ? c.groups.map((g) => quotaGroupHTML(c, g, minQ)).join("") : `<p class="q-none">Este CLI no informa su cuota. Si da un error de límite, sus modelos se pausan hasta la hora que indique.</p>`}
+    </div>`).join("")}</div>
+  </section>` : "";
 
   const runnersSec = `<section class="swarm-sec" aria-label="CLIs y niveles">
     <div class="swarm-head">
@@ -3801,7 +3851,7 @@ function swarmHTML() {
       : `<p class="swarm-empty">Sin coincidencias</p>`}
   </details>`;
 
-  return `<div class="swarm">${bar}<div class="swarm-grid">${workersSec}${runnersSec}${boardSec}</div>${dbgSec}</div>`;
+  return `<div class="swarm">${bar}<div class="swarm-grid">${workersSec}${quotaSec}${runnersSec}${boardSec}</div>${dbgSec}</div>`;
 }
 
 main.addEventListener("click", async (e) => {
@@ -4319,6 +4369,79 @@ function renderMd(src) {
   return out.join("").replace(/\u0000CODE(\d+)\u0000/g, (_, i) => blocks[+i]);
 }
 
+/* ---------- Cuotas ---------- */
+const QWIN = { mensual: "mes", semanal: "sem", "5h": "5h" };
+const qWin = (w) => QWIN[w] ?? w ?? "";
+const qTone = (pct, minQ) => (pct <= 0 ? "bad" : pct < minQ ? "warn" : "ok");
+const minQuota = () => SW?.runners?.minQuotaPct ?? 15;
+
+function quotaGroupHTML(c, g, minQ) {
+  const head = `<div class="q-grp-top"><strong>${esc(g.label)}</strong><span>${g.scope === "terceros" ? "terceros" : "propios"}${g.models ? ` · ${g.models} ${g.models === 1 ? "modelo" : "modelos"}` : ""}</span></div>`;
+  const real = g.windows.filter((w) => !w.learned);
+  const learned = g.windows.find((w) => w.learned);
+  if (!real.length) {
+    return `<div class="q-grp">${head}${learned
+      ? `<p class="q-none is-bad">Agotada${learned.resetAt ? ` hasta ${esc(fmtWhen(learned.resetAt))}` : ""}. ${esc(c.name)} no da el porcentaje: se supo por un error de límite.</p>`
+      : `<p class="q-none">${esc(c.name)} no da el porcentaje de este grupo. Si se agota, sus modelos se pausan hasta el reinicio${c.cli === "grok" ? " mensual" : ""}.</p>`}</div>`;
+  }
+  return `<div class="q-grp">${head}${real.map((w) => {
+    if (w.payAsYouGo) return `<div class="q-win"><span>${esc(w.window)}</span><span>pago por uso</span></div>`;
+    const pct = Math.max(0, Math.min(100, Number(w.remainingPct) || 0));
+    return `<div class="q-win" data-tone="${qTone(pct, minQ)}">
+      <span>${esc(w.window)}</span>
+      <span class="q-bar" aria-hidden="true"><i style="width:${pct}%"></i></span>
+      <span class="q-pct">${Math.round(pct)}%</span>
+      ${w.resetAt ? `<span class="q-reset">vuelve ${esc(fmtWhen(w.resetAt))}</span>` : ""}
+    </div>`;
+  }).join("")}</div>`;
+}
+
+// Resumen de una línea por CLI para el selector: «Gemini 95% 5h, 23% sem · Claude y GPT 20% sem».
+function quotaLine(cliId) {
+  const c = (SW?.quotaSummary || []).find((x) => x.cli === cliId);
+  if (!c) return "";
+  return c.groups.map((g) => {
+    const real = g.windows.filter((w) => !w.learned);
+    const learned = g.windows.find((w) => w.learned);
+    const val = real.length
+      ? real.map((w) => (w.payAsYouGo ? "pago por uso" : `${Math.round(w.remainingPct)}% ${qWin(w.window)}`)).join(", ")
+      : learned ? `agotada${learned.resetAt ? " hasta " + fmtWhen(learned.resetAt) : ""}` : "sin dato";
+    return `${g.label} ${val}`;
+  }).join(" · ");
+}
+
+// Cuota de un modelo: la ventana que más aprieta de su grupo, o la pausa si dio error de límite.
+function quotaTag(spec) {
+  const st = SW?.runners?.state?.[spec];
+  if (st?.status === "cooldown" && st.cooldownUntil && Date.parse(st.cooldownUntil) > Date.now()) {
+    return { text: "sin cuota", tone: "bad", title: `Sin cuota hasta ${fmtWhen(st.cooldownUntil)}` };
+  }
+  const q = SW?.quotaBySpec?.[spec];
+  if (!q) return { text: "", tone: "", title: "" };
+  if (q.payAsYouGo) return { text: "pago por uso", tone: "", title: "Sin límite: pago por uso activado" };
+  const pct = Math.round(q.remainingPct);
+  return {
+    text: `${pct}% ${qWin(q.window)}`,
+    tone: qTone(q.remainingPct, minQuota()),
+    title: `${q.group ? q.group + ": " : ""}queda ${pct}% (${q.window})${q.resetAt ? ", vuelve " + fmtWhen(q.resetAt) : ""}`,
+  };
+}
+
+// Pinta las cuotas sobre el selector ya dibujado, sin rehacerlo (así no se cierra si está abierto).
+function paintModelQuota() {
+  const sel = $("#chat-model");
+  if (!sel) return;
+  sel.querySelectorAll("[data-qsum]").forEach((el) => { el.textContent = quotaLine(el.dataset.qsum); });
+  sel.querySelectorAll("sl-option[data-spec]").forEach((o) => {
+    const t = quotaTag(o.dataset.spec);
+    const tag = o.querySelector(".q-tag");
+    if (!tag) return;
+    tag.textContent = t.text;
+    tag.dataset.tone = t.tone;
+    o.title = t.title;
+  });
+}
+
 function modelOptionsHTML(curCli, curModel) {
   const clis = SW?.runners?.clis || [];
   if (!clis.length) return `<sl-option value="__empty">CLI por defecto</sl-option><sl-divider></sl-divider>
@@ -4327,9 +4450,9 @@ function modelOptionsHTML(curCli, curModel) {
     const opts = (c.models || ["default"]).map((m) => {
       const val = `${encVal(c.id)}::${encVal(m)}`;
       const label = m === "default" ? c.name : (m.toLowerCase().startsWith(c.id.toLowerCase()) ? m : `${c.id} · ${m}`);
-      return `<sl-option value="${esc(val)}">${esc(label)}</sl-option>`;
+      return `<sl-option value="${esc(val)}" data-spec="${esc(c.id + ":" + m)}">${esc(label)}<span slot="suffix" class="q-tag"></span></sl-option>`;
     }).join("");
-    return `${i ? `<sl-divider></sl-divider>` : ""}<small class="sl-grp">${esc(c.name)}${c.auth ? "" : " (sin auth)"}</small>${opts}`;
+    return `${i ? `<sl-divider></sl-divider>` : ""}<small class="sl-grp">${esc(c.name)}${c.auth ? "" : " (sin auth)"}</small><small class="sl-qsum" data-qsum="${esc(c.id)}"></small>${opts}`;
   }).join("");
 }
 
@@ -4349,6 +4472,7 @@ function renderComposerCfg(effort, cli, model) {
     <sl-select id="chat-model" class="cfg-sel" size="small" hoist placement="top-start" value="${esc(modelVal)}" aria-label="CLI y modelo">${modelOptionsHTML(cli, model)}</sl-select>`;
   slSet($("#chat-model"), modelVal);
   slSet($("#chat-effort"), effort);
+  paintModelQuota();
 }
 
 function messageHTML(m) {
