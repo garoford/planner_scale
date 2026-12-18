@@ -62,7 +62,7 @@ ejecuta `validar`. Ids nuevos: siguiente número del prefijo. Fechas: `YYYY-MM-D
 Si el resumen dice «Plan vacío»:
 1. Si hay código, léelo. Pregunta al usuario qué quiere construir y para quién.
 2. Pon nombre al proyecto y, si lo dice, a «Plan 1».
-3. Crea áreas, fases, decisiones y tarjetas.
+3. Crea áreas, fases, decisiones, tarjetas y los flujos de los recorridos principales.
 4. Dile que lo vea con `node plan/server.js`.
 
 ## Al planificar
@@ -70,8 +70,14 @@ Si el resumen dice «Plan vacío»:
 - Cada tarjeta de Listo se ejecuta sin más contexto: pasos en el checklist; en las notas, archivos afectados y
   cuándo está terminada.
 - Capturas o PDF del usuario: `adjuntar` a su tarjeta y di en las notas qué mirar.
-- Flujos: en `flows`, `source` en Mermaid (`flowchart LR|TD`, `sequenceDiagram`, `stateDiagram-v2`,
-  `erDiagram`…), nodos cortos. Si generan trabajo, crea las tarjetas y pon sus ids en `cards` del flujo.
+- Flujos: no esperes a que te los pidan. Cuando la conversación defina un recorrido (pasos de un usuario,
+  un proceso del negocio, estados de algo como un pedido o una cotización, cómo se relacionan los datos),
+  crea su flujo; si ya existe, actualízalo. Uno por recorrido, no uno por tarjeta. Vale también cuando el
+  plan es copiar o migrar otro sistema: sus recorridos se dibujan aquí igual.
+- Formato: en `flows`, `source` en Mermaid (`flowchart LR|TD`, `sequenceDiagram`, `stateDiagram-v2`,
+  `erDiagram`…), nodos cortos. Pon en `cards` del flujo los ids de las tarjetas que lo construyen; si falta
+  trabajo, crea sus tarjetas.
+- Al cerrar una sesión de planificación, repasa: si hay recorridos sin flujo, créalos.
 
 ## Al ejecutar una tarjeta
 1. `mover <id> curso`; `ver <id>` da las rutas de sus adjuntos.
