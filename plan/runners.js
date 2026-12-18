@@ -760,7 +760,7 @@ function quotaSummary(d) {
   return (d.clis || []).filter((c) => c.auth !== false).map((c) => {
     const groups = new Map();
     const add = (name) => {
-      if (!groups.has(name)) groups.set(name, { group: name, label: QUOTA_LABEL[name] || name, scope: quotaScope(c.id, name), windows: [], models: 0 });
+      if (!groups.has(name)) groups.set(name, { group: name, label: QUOTA_LABEL[name] || name, scope: quotaScope(c.id, name), windows: [], models: 0, members: [] });
       return groups.get(name);
     };
     if (c.id === "grok") { add(GROK_NATIVE_GROUP); if ((c.models || []).some((m) => !isGrokNative(m) && m !== "default")) add(GROK_OTHER_GROUP); }
@@ -769,7 +769,7 @@ function quotaSummary(d) {
       add(q.group).windows.push({ window: q.window, remainingPct: q.remainingPct, resetAt: q.resetAt || "", ...(q.learned ? { learned: true } : {}), ...(q.payAsYouGo ? { payAsYouGo: true } : {}) });
     }
     for (const m of c.models || []) {
-      for (const g of groups.values()) if (quotaApplies(c.id, m, { group: g.group, match: (c.quota || []).find((q) => q.group === g.group)?.match })) g.models++;
+      for (const g of groups.values()) if (quotaApplies(c.id, m, { group: g.group, match: (c.quota || []).find((q) => q.group === g.group)?.match })) { g.models++; g.members.push(m); }
     }
     return { cli: c.id, name: c.name, quotaAt: c.quotaAt || "", groups: [...groups.values()] };
   });
@@ -786,7 +786,7 @@ function quotaForSpec(d, spec) {
   const blocking = relevant.filter((q) => !q.payAsYouGo && typeof q.remainingPct === "number");
   if (!blocking.length) return { remainingPct: 100, payAsYouGo: true, windows: relevant };
   const min = blocking.reduce((a, b) => (b.remainingPct < a.remainingPct ? b : a));
-  return { remainingPct: min.remainingPct, window: min.window, group: min.group, resetAt: min.resetAt || "", windows: relevant };
+  return { remainingPct: min.remainingPct, window: min.window, group: min.group, resetAt: min.resetAt || "", ...(min.learned ? { learned: true } : {}), windows: relevant };
 }
 
 // Informe de cobertura: qué CLIs autenticados y cuántos modelos faltan por clasificar.
@@ -1287,6 +1287,20 @@ function markReady(spec) {
   st.status = "ready";
   st.cooldownUntil = null;
   st.reason = "";
+  // Reactivar a mano también levanta el agotamiento aprendido de su grupo (todos los terceros de grok
+  // vuelven juntos), y la pausa de los demás modelos de ese grupo, que venía del mismo error.
+  const { cli, model } = parseSpec(key);
+  const c = (d.clis || []).find((x) => x.id === cli);
+  const cleared = (c?.quota || []).filter((q) => q.learned && quotaApplies(cli, model, q));
+  if (cleared.length) {
+    c.quota = c.quota.filter((q) => !cleared.includes(q));
+    for (const [k, other] of Object.entries(d.state || {})) {
+      const o = parseSpec(k);
+      if (o.cli === cli && other.status === "cooldown" && other.reason === "quota" && cleared.some((q) => quotaApplies(cli, o.model, q))) {
+        other.status = "ready"; other.cooldownUntil = null; other.reason = "";
+      }
+    }
+  }
   return writeRunners(d);
 }
 

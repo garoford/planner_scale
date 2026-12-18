@@ -3695,8 +3695,11 @@ function swarmHTML() {
       const q = qMap[spec];
       const rk = rkMap[spec];
       const lowQ = q && !q.payAsYouGo && q.remainingPct < minQ;
-      const cd = info.status === "cooldown" && info.cooldownUntil && Date.parse(info.cooldownUntil) > Date.now();
-      const statusText = cd ? `Sin cuota hasta ${fmtWhen(info.cooldownUntil)}`
+      // Agotado por su grupo (p. ej. todos los terceros de grok tras un error de límite) cuenta como pausa.
+      const out = q && !q.payAsYouGo && q.remainingPct <= 0;
+      const cd = (info.status === "cooldown" && info.cooldownUntil && Date.parse(info.cooldownUntil) > Date.now()) || out;
+      const until = info.status === "cooldown" && info.cooldownUntil && Date.parse(info.cooldownUntil) > Date.now() ? info.cooldownUntil : q?.resetAt;
+      const statusText = cd ? `Sin cuota${until ? " hasta " + fmtWhen(until) : ""}`
         : lowQ ? `Cuota baja (${Math.round(q.remainingPct)}% ${qWin(q.window)} < ${minQ}%)`
         : `Listo${q ? " · " + (q.payAsYouGo ? "pago por uso" : Math.round(q.remainingPct) + "% " + qWin(q.window)) : ""}${info.runs ? " · " + info.runs + " usos" : ""}`;
       return `<div class="runner-row">
@@ -3704,7 +3707,7 @@ function swarmHTML() {
         <span class="runner-spec" translate="no">${esc(spec)}</span>
         ${rk ? `<span class="runner-score" title="${esc(rk.matched)} (Intelligence Index)">${rk.score}</span>` : ""}
         <span class="runner-st ${cd || lowQ ? "is-cd" : "is-ok"}">${esc(statusText)}</span>
-        ${cd ? `<button class="btn sm" type="button" data-ready="${esc(spec)}">Reactivar</button>` : ""}
+        ${cd && (!out || q.learned) ? `<button class="btn sm" type="button" data-ready="${esc(spec)}" title="${out ? "Levanta la pausa de todo su grupo de cuota" : "Vuelve a darle tarjetas"}">Reactivar</button>` : ""}
         <button class="btn ghost icon sm" type="button" data-rm-tier="${esc(t)}" data-spec="${esc(spec)}" title="Quitar de ${t}" aria-label="Quitar ${esc(spec)} de ${t}">${I.x}</button>
       </div>`;
     }).join("");
@@ -4396,17 +4399,26 @@ function quotaGroupHTML(c, g, minQ) {
   }).join("")}</div>`;
 }
 
-// Resumen de una línea por CLI para el selector: «Gemini 95% 5h, 23% sem · Claude y GPT 20% sem».
-function quotaLine(cliId) {
+// Grupos propios + terceros de un CLI, o null si su cuota no se separa así.
+function cliScopes(cliId) {
+  const c = (SW?.quotaSummary || []).find((x) => x.cli === cliId);
+  const gs = (c?.groups || []).filter((g) => (g.members || []).length);
+  return gs.some((g) => g.scope === "terceros") && gs.some((g) => g.scope === "propios")
+    ? [...gs].sort((a, b) => (a.scope === "propios" ? -1 : 1) - (b.scope === "propios" ? -1 : 1)) : null;
+}
+
+// Resumen de una línea para el selector: «Gemini 95% 5h, 23% sem · Claude y GPT 20% sem».
+// Con un grupo dado (bloque de propios o de terceros), solo ese grupo y sin repetir su nombre.
+function quotaLine(cliId, only = "") {
   const c = (SW?.quotaSummary || []).find((x) => x.cli === cliId);
   if (!c) return "";
-  return c.groups.map((g) => {
+  return c.groups.filter((g) => !only || g.group === only).map((g) => {
     const real = g.windows.filter((w) => !w.learned);
     const learned = g.windows.find((w) => w.learned);
     const val = real.length
       ? real.map((w) => (w.payAsYouGo ? "pago por uso" : `${Math.round(w.remainingPct)}% ${qWin(w.window)}`)).join(", ")
       : learned ? `agotada${learned.resetAt ? " hasta " + fmtWhen(learned.resetAt) : ""}` : "sin dato";
-    return `${g.label} ${val}`;
+    return only ? `${g.label}: ${val}` : `${g.label} ${val}`;
   }).join(" · ");
 }
 
@@ -4419,6 +4431,7 @@ function quotaTag(spec) {
   const q = SW?.quotaBySpec?.[spec];
   if (!q) return { text: "", tone: "", title: "" };
   if (q.payAsYouGo) return { text: "pago por uso", tone: "", title: "Sin límite: pago por uso activado" };
+  if (q.remainingPct <= 0) return { text: "sin cuota", tone: "bad", title: `${q.group ? q.group + ": " : ""}sin cuota${q.resetAt ? " hasta " + fmtWhen(q.resetAt) : ""}` };
   const pct = Math.round(q.remainingPct);
   return {
     text: `${pct}% ${qWin(q.window)}`,
@@ -4431,7 +4444,7 @@ function quotaTag(spec) {
 function paintModelQuota() {
   const sel = $("#chat-model");
   if (!sel) return;
-  sel.querySelectorAll("[data-qsum]").forEach((el) => { el.textContent = quotaLine(el.dataset.qsum); });
+  sel.querySelectorAll("[data-qsum]").forEach((el) => { el.textContent = quotaLine(el.dataset.qsum, el.dataset.qgrp || ""); });
   sel.querySelectorAll("sl-option[data-spec]").forEach((o) => {
     const t = quotaTag(o.dataset.spec);
     const tag = o.querySelector(".q-tag");
@@ -4446,13 +4459,23 @@ function modelOptionsHTML(curCli, curModel) {
   const clis = SW?.runners?.clis || [];
   if (!clis.length) return `<sl-option value="__empty">CLI por defecto</sl-option><sl-divider></sl-divider>
     <sl-option value="__scan"${swScanning ? " disabled" : ""}>${swScanning ? "Buscando CLIs…" : "Buscar CLIs instalados"}</sl-option>`;
+  const optHTML = (c, m) => {
+    const val = `${encVal(c.id)}::${encVal(m)}`;
+    const label = m === "default" ? c.name : (m.toLowerCase().startsWith(c.id.toLowerCase()) ? m : `${c.id} · ${m}`);
+    return `<sl-option value="${esc(val)}" data-spec="${esc(c.id + ":" + m)}">${esc(label)}<span slot="suffix" class="q-tag"></span></sl-option>`;
+  };
   return clis.map((c, i) => {
-    const opts = (c.models || ["default"]).map((m) => {
-      const val = `${encVal(c.id)}::${encVal(m)}`;
-      const label = m === "default" ? c.name : (m.toLowerCase().startsWith(c.id.toLowerCase()) ? m : `${c.id} · ${m}`);
-      return `<sl-option value="${esc(val)}" data-spec="${esc(c.id + ":" + m)}">${esc(label)}<span slot="suffix" class="q-tag"></span></sl-option>`;
-    }).join("");
-    return `${i ? `<sl-divider></sl-divider>` : ""}<small class="sl-grp">${esc(c.name)}${c.auth ? "" : " (sin auth)"}</small><small class="sl-qsum" data-qsum="${esc(c.id)}"></small>${opts}`;
+    const models = c.models || ["default"];
+    const div = i ? `<sl-divider></sl-divider>` : "";
+    const noAuth = c.auth ? "" : " (sin auth)";
+    // Un CLI con cuota separada para propios y terceros (grok, agy) se lista en dos bloques: si los
+    // terceros se agotan, se agotan todos juntos, y así se ve de un vistazo.
+    const split = cliScopes(c.id);
+    if (split) {
+      const rest = models.filter((m) => !split.some((g) => g.members.includes(m)));
+      return div + split.map((g, j) => `<small class="sl-grp">${esc(c.name)} · ${g.scope === "terceros" ? "terceros" : "propios"}${noAuth}</small><small class="sl-qsum" data-qsum="${esc(c.id)}" data-qgrp="${esc(g.group)}"></small>${(j ? g.members : [...rest, ...g.members]).filter((m) => models.includes(m)).map((m) => optHTML(c, m)).join("")}`).join(`<sl-divider></sl-divider>`);
+    }
+    return `${div}<small class="sl-grp">${esc(c.name)}${noAuth}</small><small class="sl-qsum" data-qsum="${esc(c.id)}"></small>${models.map((m) => optHTML(c, m)).join("")}`;
   }).join("");
 }
 
@@ -4462,7 +4485,8 @@ const EFFORTS = [["__auto", "Auto"], ["bajo", "Bajo"], ["medio", "Medio"], ["alt
 function renderComposerCfg(effort, cli, model) {
   const clis = SW?.runners?.clis || [];
   const modelVal = clis.length ? `${encVal(cli)}::${encVal(model)}` : "__empty";
-  const key = [effort, modelVal, swScanning, clis.map((c) => c.id + (c.models || []).join()).join("|")].join("#");
+  const key = [effort, modelVal, swScanning, clis.map((c) => c.id + (c.models || []).join()).join("|"),
+    (SW?.quotaSummary || []).map((c) => c.groups.map((g) => (g.members || []).length).join()).join("|")].join("#");
   if (key === cfgKey && $("#chat-model")) return;
   cfgKey = key;
   $("#comp-cfg").innerHTML = `<sl-select id="chat-effort" class="cfg-sel" size="small" hoist placement="top-start" value="${esc(effort)}" aria-label="Razonamiento del modelo">

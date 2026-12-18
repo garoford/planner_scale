@@ -171,7 +171,7 @@ function swarmPayload(requestedHiveId = "") {
   for (const c of r.clis || []) for (const m of c.models || []) specs.add(`${c.id}:${m}`);
   for (const spec of specs) {
     const q = runners.quotaForSpec(r, spec);
-    if (q) quotaBySpec[spec] = { remainingPct: q.remainingPct, window: q.window || "", group: q.group || "", resetAt: q.resetAt || "", ...(q.payAsYouGo ? { payAsYouGo: true } : {}) };
+    if (q) quotaBySpec[spec] = { remainingPct: q.remainingPct, window: q.window || "", group: q.group || "", resetAt: q.resetAt || "", ...(q.payAsYouGo ? { payAsYouGo: true } : {}), ...(q.learned ? { learned: true } : {}) };
   }
   return {
     hiveId,
