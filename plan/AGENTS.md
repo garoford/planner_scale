@@ -100,6 +100,11 @@ Trabajo nuevo: `nueva`, no lo hagas sin registrar. Dudas: `nota <id> "Duda: …"
   - `--effort bajo|medio|alto|max`: ajusta el nivel de razonamiento del modelo según la dificultad real de esa tarjeta (p. ej., un modelo de tier `alto` en una tarea directa puede ir con `--effort bajo` o `medio`; un problema complejo o de concurrencia con `--effort alto` o `max`).
   - `--deps c1,c2`: tarjetas previas obligatorias.
   - `--scope ruta1,ruta2`: archivos o carpetas que la tarjeta posee en exclusiva (Single Owner). Dos tarjetas con `scope` solapado no corren a la vez; las disjuntas corren en paralelo en git worktrees aislados y un integrador único las fusiona una por una.
+    Si la raíz del proyecto no es un repo git pero agrupa varios (un workspace con un repo por carpeta), el scope
+    decide dónde trabaja cada tarjeta: recibe un worktree de cada repo que toca, en la misma ruta relativa, y al
+    terminar se integra en la rama actual de cada uno. Una tarjeta sin scope, o con rutas fuera de todo repo,
+    trabaja directamente en la carpeta y sin commit. En un workspace así, dale a cada tarjeta un scope dentro de
+    sus repos.
 - **Reparto entre modelos:** dentro del nivel de la tarjeta, entre los modelos a menos de un 10% del mejor con cuota, la orquestación elige el del CLI con menos intérpretes corriendo (si empatan, el de más cuota), para repartir la carga entre cuentas, y no pone más de 3 intérpretes a la vez en un mismo CLI (`PLANNER_MAX_PER_CLI` para cambiarlo). Si su nivel no tiene un modelo así, prueba en los niveles superiores (nunca baja) y, si tampoco, cualquier modelo de su nivel; solo si nada cumple pasa del tope, para no dejar la tarjeta esperando.
 - **Cuotas con grupos de modelos:** algunos CLIs miden la cuota por grupo y no por ventana de 5 h (por ejemplo, un límite mensual para sus modelos propios y otro para los de terceros). Si el CLI solo informa uno, el otro se aprende del primer error de límite: todo ese grupo queda sin cuota hasta su reinicio y la orquestación deja de probar sus modelos uno por uno.
 - **Margen para tareas largas:** las tarjetas de nivel `alto` o con razonamiento `alto`/`max` evitan los modelos con menos de un 30% en su ventana de 5 h, para no cortarse a la mitad; si ninguno tiene ese margen, usan el umbral normal.

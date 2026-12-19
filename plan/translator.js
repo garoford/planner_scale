@@ -81,7 +81,7 @@ function buildChatCommand(cliObj, model, prompt, { effort = "", sessionId = "" }
       return {
         bin,
         args: [
-          "exec", "--sandbox", "workspace-write", "--json",
+          "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--json",
           ...(sid ? ["resume", sid] : []),
           ...(m ? ["-m", m] : []),
           ...(effEn ? ["-c", `model_reasoning_effort="${effEn === "max" ? "high" : effEn}"`] : []),

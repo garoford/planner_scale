@@ -1487,7 +1487,7 @@ function buildCommand(cliObj, model, prompt, { effort = "" } = {}) {
       return {
         bin,
         args: [
-          "exec", "--sandbox", "workspace-write", "--ephemeral",
+          "exec", "--sandbox", "workspace-write", "--skip-git-repo-check", "--ephemeral",
           "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify(codexWritableRoots())}`,
           "-c", "sandbox_workspace_write.network_access=true",
           ...(m ? ["-m", m] : []),
