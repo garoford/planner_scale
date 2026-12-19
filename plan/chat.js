@@ -2,6 +2,7 @@
 // Usa translator.js para convertir cualquier CLI local a eventos normalizados en HTML.
 // Sin dependencias externas: puro Node estándar.
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
 const { DATA_DIR, LOGS_DIR, normEffort, logDebug, readBoard, readSwarmState, deleteGroupBoard, clearDebug } = require("./store");
@@ -28,6 +29,14 @@ const TEXT_EXTS = new Set(["txt", "md", "json", "js", "mjs", "cjs", "ts", "tsx",
 const MAX_CHAT_FILE = 20 * 1024 * 1024;
 
 const activeRuns = new Map(); // agentId -> { child, aborted }
+// La sesión nativa de cada CLI vive en el HOME de esta máquina (~/.claude, ~/.grok…). chats.json viaja
+// con git a otras PC y perfiles: allí esa sesión no existe, así que se marca dónde se creó.
+const SESSION_HOST = `${os.hostname()}:${os.homedir()}`;
+// Lo que dicen los CLIs al pedirles retomar una sesión que no tienen.
+const RESUME_MISSING = /no (?:conversation|session|thread|rollout)s? found|(?:session|conversation|thread)[^\n]{0,60}not found|could not find (?:the )?(?:session|conversation|thread)|unknown session/i;
+// Historial que se le pasa a un CLI que empieza sin sesión (cambio de modelo, otra PC, relevo).
+const HISTORY_BUDGET = 24000;
+const HISTORY_PER_MSG = 2500;
 const subscribers = new Map(); // agentId -> Set(fn)
 const changeListeners = new Set();
 
@@ -285,15 +294,28 @@ function stopTurn(id) {
 
 function buildPromptForAgent(agent, userText, files, agents) {
   const parts = [];
-  // Si no hay sesión nativa previa pero ya hay historial, inyectamos los últimos 6 mensajes
+  // Sin sesión nativa (otro modelo, otra PC u otro perfil) pero con historial: se le pasa la
+  // conversación, de la más reciente hacia atrás hasta llenar el presupuesto. Los turnos que fallaron
+  // sin responder no aportan y se saltan.
   if (!agent.cliSessionId && agent.messages.length > 2) {
-    const prev = agent.messages.slice(agent.role === "brain" ? -14 : -8, -2);
-    parts.push("Contexto reciente de esta conversación:");
-    for (const m of prev) {
+    const prev = agent.messages.slice(0, -2).filter((m) => String(m.text || "").trim() && !(m.role === "assistant" && m.error && !m.text));
+    const picked = [];
+    let used = 0;
+    for (let i = prev.length - 1; i >= 0; i--) {
+      const m = prev[i];
       const who = m.role === "system" ? "Planner" : m.role === "user" ? (m.from === "planner" ? "Planner" : "Usuario") : `Asistente${m.runner ? " (" + m.runner + ")" : ""}`;
-      parts.push(`[${who}]: ${String(m.text || m.error || "").slice(0, 1500)}`);
+      const t = String(m.text).trim();
+      const line = `[${who}]: ${t.length > HISTORY_PER_MSG ? t.slice(0, HISTORY_PER_MSG) + " […]" : t}`;
+      if (used + line.length > HISTORY_BUDGET && picked.length) break;
+      picked.unshift(line);
+      used += line.length;
     }
-    parts.push("");
+    if (picked.length) {
+      parts.push(picked.length < prev.length
+        ? `Historial de esta conversación (los últimos ${picked.length} de ${prev.length} mensajes; empiezas sin la sesión anterior del CLI, así que esto es lo que se habló):`
+        : "Historial de esta conversación (empiezas sin la sesión anterior del CLI, así que esto es lo que se habló):");
+      parts.push(...picked, "");
+    }
   }
   if (!agent.cliSessionId) {
     parts.push("Trabajas dentro de este proyecto con planner_scale (lee plan/AGENTS.md o usa `node plan/cli.js` si necesitas ver o editar el plan).");
@@ -367,6 +389,13 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
   const rData = runners.readRunners();
   const cliObj = (rData.clis || []).find((c) => c.id === agent.cli);
   if (!cliObj) throw new Error(`CLI "${agent.cli || "(sin elegir)"}" no encontrado. Ejecuta Escanear CLIs primero.`);
+
+  // Una sesión creada en otra máquina o perfil no se puede retomar aquí: se empieza de cero con el historial.
+  if (agent.cliSessionId && agent.cliSessionHost && agent.cliSessionHost !== SESSION_HOST) {
+    agent.cliSessionId = "";
+    delete agent.cliSessionHost;
+  }
+  const usedSid = agent.cliSessionId || "";
 
   const now = new Date().toISOString();
   const userMsg = {
@@ -472,7 +501,7 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
     if (!a) return;
     const m = a.messages.find((x) => x.id === asstMsg.id);
     if (m) { m.text = textAcc; m.thinking = thinkAcc; m.tools = toolsAcc; }
-    if (capturedSid) a.cliSessionId = capturedSid;
+    if (capturedSid) { a.cliSessionId = capturedSid; a.cliSessionHost = SESSION_HOST; }
     a.updatedAt = new Date().toISOString();
     writeChats(cur);
   };
@@ -571,6 +600,26 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
     }
     const rawErr = spawnErr || errText || (code !== 0 && !aborted ? stderrTail.trim().slice(-350) || `El CLI salió con código ${code}` : "");
     const ok = !aborted && code === 0 && !rawErr;
+    // La sesión guardada no existe aquí (chat traído de otra PC, o el CLI la borró): se descarta y el
+    // mismo mensaje se vuelve a enviar enseguida, ya con el historial, sin que el usuario vea el error.
+    if (!ok && !aborted && usedSid && !textAcc.trim() && !toolsAcc.length && RESUME_MISSING.test(`${rawErr}\n${stderrTail}`)) {
+      const cur = readChats();
+      const a = cur.agents.find((x) => x.id === id);
+      if (a) {
+        a.messages = a.messages.filter((m) => m.id !== userMsg.id && m.id !== asstMsg.id);
+        a.cliSessionId = "";
+        delete a.cliSessionHost;
+        a.status = "idle";
+        writeChats(cur);
+      }
+      logDebug({ src: "chat", op: "resume_missing", ok: true, runner: `${agent.cli}:${agent.model}`, ms, meta: { agentId: id } });
+      emitEvent(id, { type: "turn_done", messageId: asstMsg.id, ok: false, aborted: true, ms, error: "" });
+      try { sendMessage(id, { text: cleanText, files: cleanFiles, from, relayDepth }); } catch (err) {
+        logDebug({ src: "chat", op: "resume_missing", ok: false, error: err.message, meta: { agentId: id } });
+        notifyChange();
+      }
+      return;
+    }
     const isQuota = !ok && !aborted && (quotaFlag || runners.isQuotaError(rawErr + "\n" + stderrTail, code || 1));
     if (isQuota) {
       runners.markCooldown(`${agent.cli}:${agent.model}`, { output: [rawErr, stderrTail, quotaResetAt].filter(Boolean).join("\n"), reason: "quota" });
@@ -591,7 +640,7 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
     const a = cur.agents.find((x) => x.id === id);
     if (a) {
       a.status = ok || aborted ? "idle" : "error";
-      if (capturedSid) a.cliSessionId = capturedSid;
+      if (capturedSid) { a.cliSessionId = capturedSid; a.cliSessionHost = SESSION_HOST; }
       const m = a.messages.find((x) => x.id === asstMsg.id);
       if (m) {
         m.text = textAcc || (aborted ? "(Detenido por el usuario)" : "");
