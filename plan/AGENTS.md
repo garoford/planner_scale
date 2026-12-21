@@ -105,6 +105,8 @@ Trabajo nuevo: `nueva`, no lo hagas sin registrar. Dudas: `nota <id> "Duda: …"
     terminar se integra en la rama actual de cada uno. Una tarjeta sin scope, o con rutas fuera de todo repo,
     trabaja directamente en la carpeta y sin commit. En un workspace así, dale a cada tarjeta un scope dentro de
     sus repos.
+    Cada worktree recibe las dependencias instaladas del repo principal (`node_modules` enlazado, `vendor` y
+    `.env` copiados, fuera de git), así el intérprete prueba sin reinstalar.
 - **Reparto entre modelos:** dentro del nivel de la tarjeta, entre los modelos a menos de un 10% del mejor con cuota, la orquestación elige el del CLI con menos intérpretes corriendo (si empatan, el de más cuota), para repartir la carga entre cuentas, y no pone más de 3 intérpretes a la vez en un mismo CLI (`PLANNER_MAX_PER_CLI` para cambiarlo). Si su nivel no tiene un modelo así, prueba en los niveles superiores (nunca baja) y, si tampoco, cualquier modelo de su nivel; solo si nada cumple pasa del tope, para no dejar la tarjeta esperando.
 - **Cuotas con grupos de modelos:** algunos CLIs miden la cuota por grupo y no por ventana de 5 h (por ejemplo, un límite mensual para sus modelos propios y otro para los de terceros). Si el CLI solo informa uno, el otro se aprende del primer error de límite: todo ese grupo queda sin cuota hasta su reinicio y la orquestación deja de probar sus modelos uno por uno.
 - **Margen para tareas largas:** las tarjetas de nivel `alto` o con razonamiento `alto`/`max` evitan los modelos con menos de un 30% en su ventana de 5 h, para no cortarse a la mitad; si ninguno tiene ese margen, usan el umbral normal.

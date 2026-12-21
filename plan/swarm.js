@@ -81,6 +81,11 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
           : "Tu worktree CONSERVA el avance parcial del agente anterior. Antes de reescribir nada, revisa `git status`, `git log -n 3` y `git diff`" + (ws && ws.repos.length > 1 ? " en cada repo" : "") + ", conserva lo útil y completa los pasos pendientes del checklist.")
         : "El agente anterior falló antes de dejar cambios; ejecuta la tarjeta desde el estado actual del worktree.",
     );
+  } else if (ws?.reused) {
+    lines.push(
+      "\n## Intento anterior",
+      "Tu rama ya trae commits de un intento anterior de esta tarjeta (quedó sin integrar: lee en las notas el motivo, p. ej. un «Error en verificación»). Revisa `git log` y `git diff` contra la rama base, conserva lo hecho, corrige lo que falló y completa los pasos pendientes del checklist: no la rehagas desde cero.",
+    );
   }
   if (card.notes) lines.push(`\n## Notas de la tarjeta\n${card.notes}`);
   if (card.checklist?.length) {
@@ -113,7 +118,13 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
 }
 
 // Dónde trabaja el intérprete, dicho según el caso (worktree único, varios repos o en la carpeta).
+const DEPS_RULE = "- Las dependencias instaladas del repo principal ya están en tu worktree (node_modules enlazado, vendor y .env copiados): úsalas para probar y no reinstales. Si necesitas una dependencia nueva, déjalo en una nota en vez de instalarla.";
+
 function workplaceRules(card, ws) {
+  return [...workplaceBase(card, ws), ...(ws && !ws.inPlace ? [DEPS_RULE] : [])];
+}
+
+function workplaceBase(card, ws) {
   if (!ws || (ws.repos.length === 1 && !ws.repos[0].rel)) return [`- Trabajas en un git worktree aislado en la rama plan/${card.id}. NO hagas git merge ni cambies de rama.`];
   if (ws.inPlace) return [
     `- Trabajas directamente en la carpeta del proyecto (${PROJECT_ROOT}): las rutas de tu scope no están dentro de un repo git que se pueda aislar.`,
@@ -204,10 +215,68 @@ async function prepareWorktree(repoRoot, cardId, { reuse = false } = {}) {
     const ok = await execGit(["rev-parse", "--is-inside-work-tree"], wtPath);
     if (ok.ok) return { wtPath, branch, reused: true };
   }
-  await cleanupWorktree(repoRoot, wtPath, branch, true);
-  const res = await execGit(["worktree", "add", "-b", branch, wtPath, "HEAD"], repoRoot);
+  const res = await addWorktree(repoRoot, wtPath, branch);
   if (!res.ok) throw new Error(`No se pudo crear worktree ${branch}: ${res.out}`);
-  return { wtPath, branch, reused: false };
+  return { wtPath, branch, reused: res.resumed };
+}
+
+// Crea el worktree de una tarjeta. Si su rama ya trae commits propios (un intento anterior que falló al
+// verificar o se cortó en otra ejecución), sigue sobre esa rama en vez de borrarla: es trabajo hecho.
+async function addWorktree(repoRoot, wtPath, branch) {
+  await cleanupWorktree(repoRoot, wtPath, branch, false);
+  await execGit(["worktree", "prune"], repoRoot);
+  const ahead = await execGit(["rev-list", "--count", `HEAD..${branch}`], repoRoot);
+  if (ahead.ok && +ahead.stdout > 0) {
+    const res = await execGit(["worktree", "add", wtPath, branch], repoRoot);
+    if (res.ok) return { ...res, resumed: true };
+  }
+  await execGit(["branch", "-D", branch], repoRoot);
+  return { ...(await execGit(["worktree", "add", "-b", branch, wtPath, "HEAD"], repoRoot)), resumed: false };
+}
+
+// Un worktree nuevo no trae lo que git ignora: sin node_modules, vendor ni .env, el intérprete no puede
+// probar y pierde minutos instalando. Se traen del repo principal: node_modules como enlace (es grande y
+// Node resuelve bien los enlaces), vendor copiado (el autoload de Composer usa rutas relativas a su
+// carpeta real) y los .env copiados. Lo traído se excluye de git para que nunca entre en un commit.
+const DEP_LINK = new Set(["node_modules"]);
+const DEP_COPY = new Set(["vendor"]);
+const isEnvFile = (name) => /^\.env(\.[\w-]+)?$/.test(name) && !/\.(example|sample|dist|template)$/.test(name);
+
+async function provisionDeps(repoRoot, wtPath) {
+  const ls = await execGit(["ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z"], repoRoot);
+  if (!ls.ok) return [];
+  const brought = [];
+  for (const raw of ls.stdout.split("\0").filter(Boolean)) {
+    const rel = raw.replace(/\/$/, "");
+    const name = path.basename(rel);
+    const isDir = raw.endsWith("/");
+    const kind = isDir && DEP_LINK.has(name) ? "link" : isDir && DEP_COPY.has(name) ? "copy" : !isDir && isEnvFile(name) ? "file" : "";
+    if (!kind || rel.split("/").some((p) => DEP_LINK.has(p) && p !== name)) continue;
+    const src = path.join(repoRoot, rel);
+    const dst = path.join(wtPath, rel);
+    if (fs.existsSync(dst) || !fs.existsSync(path.dirname(dst))) continue;
+    try {
+      if (kind === "link") fs.symlinkSync(src, dst, "dir");
+      else fs.cpSync(src, dst, { recursive: true, preserveTimestamps: true, verbatimSymlinks: true });
+      brought.push(rel);
+    } catch {}
+  }
+  if (brought.length) {
+    const common = await execGit(["rev-parse", "--path-format=absolute", "--git-common-dir"], repoRoot);
+    if (common.ok) {
+      const file = path.join(common.stdout, "info", "exclude");
+      let cur = "";
+      try { cur = fs.readFileSync(file, "utf8"); } catch {}
+      const have = new Set(cur.split("\n"));
+      // Sin barra final: así también ignora el enlace, que para git no es una carpeta.
+      const add = brought.map((r) => "/" + r).filter((l) => !have.has(l));
+      if (add.length) {
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.appendFileSync(file, (cur && !cur.endsWith("\n") ? "\n" : "") + "# planner: dependencias traídas a los worktrees\n" + add.join("\n") + "\n");
+      }
+    }
+  }
+  return brought;
 }
 
 // Carpeta de trabajo que agrupa varios repos git sin serlo ella misma (p. ej. un workspace con
@@ -255,6 +324,7 @@ async function prepareWorkspace(project, card, { reuse = false } = {}) {
   const branch = `plan/${card.id}`;
   if (project.single) {
     const wt = await prepareWorktree(project.single.root, card.id, { reuse });
+    await provisionDeps(project.single.root, wt.wtPath);
     return { cwd: wt.wtPath, reused: wt.reused, inPlace: false, repos: [{ ...project.single, rel: "", wtPath: wt.wtPath, branch }] };
   }
   const repos = await cardRepos(card);
@@ -264,21 +334,27 @@ async function prepareWorkspace(project, card, { reuse = false } = {}) {
   if (reuse && fs.existsSync(base)) {
     let all = true;
     for (const r of list) if (!fs.existsSync(r.wtPath) || !(await execGit(["rev-parse", "--is-inside-work-tree"], r.wtPath)).ok) all = false;
-    if (all) return { cwd: base, reused: true, inPlace: false, repos: list };
+    if (all) {
+      for (const r of list) await provisionDeps(r.root, r.wtPath);
+      return { cwd: base, reused: true, inPlace: false, repos: list };
+    }
   }
-  for (const r of list) await cleanupWorktree(r.root, r.wtPath, branch, true);
+  for (const r of list) await cleanupWorktree(r.root, r.wtPath, branch, false);
   try { fs.rmSync(base, { recursive: true, force: true }); } catch {}
   const made = [];
+  let resumed = false;
   for (const r of list) {
     fs.mkdirSync(path.dirname(r.wtPath), { recursive: true });
-    const res = await execGit(["worktree", "add", "-b", branch, r.wtPath, "HEAD"], r.root);
+    const res = await addWorktree(r.root, r.wtPath, branch);
     if (!res.ok) {
-      for (const m of made) await cleanupWorktree(m.root, m.wtPath, branch, true);
+      for (const m of made) await cleanupWorktree(m.root, m.wtPath, branch, false);
       throw new Error(`No se pudo crear el worktree de ${r.rel} (${branch}): ${res.out}`);
     }
+    if (res.resumed) resumed = true;
     made.push(r);
   }
-  return { cwd: base, reused: false, inPlace: false, repos: list };
+  for (const r of list) await provisionDeps(r.root, r.wtPath);
+  return { cwd: base, reused: resumed, inPlace: false, repos: list };
 }
 
 async function cleanupWorkspace(ws, deleteBranch) {
@@ -945,4 +1021,4 @@ if (require.main === module) {
   runCli().catch((e) => { console.error("✗ " + e.message); process.exit(1); });
 }
 
-module.exports = { runSwarm, runCli, findReadyCards, buildWorkerPrompt };
+module.exports = { runSwarm, runCli, findReadyCards, buildWorkerPrompt, provisionDeps };

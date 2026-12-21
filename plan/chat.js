@@ -33,6 +33,9 @@ const activeRuns = new Map(); // agentId -> { child, aborted }
 // con git a otras PC y perfiles: allí esa sesión no existe, así que se marca dónde se creó.
 const SESSION_HOST = `${os.hostname()}:${os.homedir()}`;
 // Lo que dicen los CLIs al pedirles retomar una sesión que no tienen.
+// Fallos del propio CLI, no del modelo ni de la cuota: su servicio local no respondió, la sesión se cayó
+// o la API se cortó. Reintentar el mismo CLI suele repetir el fallo, así que el compositor pasa a otro.
+const CLI_CRASH = /couldn'?t create session|session stopped unexpectedly|background service timed out|ECONNRESET|socket hang up|overloaded_error|\bis overloaded\b/i;
 const RESUME_MISSING = /no (?:conversation|session|thread|rollout)s? found|(?:session|conversation|thread)[^\n]{0,60}not found|could not find (?:the )?(?:session|conversation|thread)|unknown session/i;
 // Historial que se le pasa a un CLI que empieza sin sesión (cambio de modelo, otra PC, relevo).
 const HISTORY_BUDGET = 24000;
@@ -127,7 +130,9 @@ function hiveRunning(a) {
 function pickDefaultCliModel(role) {
   const r = runners.readRunners();
   for (const tier of role === "consult" ? ["medio", "alto", "bajo"] : ["alto", "medio", "bajo"]) {
-    const p = runners.pickRunner(tier);
+    // El compositor es uno solo y dirige toda la ejecución: el mejor del ranking con cuota y margen,
+    // sin el reparto de carga entre CLIs que se usa para los intérpretes.
+    const p = runners.pickRunner(tier, role === "brain" ? { spread: false, long: true } : {});
     if (p) return { cli: p.cli, model: p.model };
   }
   const c = (r.clis || []).find((x) => x.auth !== false) || (r.clis || [])[0];
@@ -667,8 +672,13 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       });
       if (entry) notifyChange();
     });
-    if (isQuota && a?.role === "brain") {
-      try { relayBrain(id, { spec: `${agent.cli}:${agent.model}`, partial: textAcc, relayDepth }); } catch (err) {
+    const isCrash = !ok && !aborted && !isQuota && CLI_CRASH.test(`${rawErr}\n${stderrTail}`);
+    if (isCrash) {
+      // Pausa corta para que la orquestación tampoco lo elija mientras su CLI sigue fallando.
+      runners.markCooldown(`${agent.cli}:${agent.model}`, { minutes: 10, reason: "cli" });
+    }
+    if ((isQuota || isCrash) && a?.role === "brain") {
+      try { relayBrain(id, { spec: `${agent.cli}:${agent.model}`, partial: textAcc, relayDepth, reason: isQuota ? "quota" : "crash", error: rawErr }); } catch (err) {
         logDebug({ src: "chat", op: "brain_relay", ok: false, error: err.message, meta: { agentId: id } });
       }
     } else {
@@ -698,7 +708,8 @@ const MAX_RELAYS = 3;
 
 // El compositor se quedó sin cuota: pasa la conversación al siguiente modelo con cuota
 // (primero del nivel alto, luego medio), con el historial como contexto, y continúa.
-function relayBrain(id, { spec, partial = "", relayDepth = 0 }) {
+function relayBrain(id, { spec, partial = "", relayDepth = 0, reason = "quota", error = "" }) {
+  const why = reason === "crash" ? "falló por un error de su CLI" : "se quedó sin cuota";
   const d = readChats();
   const a = d.agents.find((x) => x.id === id);
   if (!a) return;
@@ -710,8 +721,8 @@ function relayBrain(id, { spec, partial = "", relayDepth = 0 }) {
   if (!pick) {
     a.messages.push({ id: "m" + Date.now().toString(36) + "s", role: "system", kind: "relay", ts: now,
       text: relayDepth >= MAX_RELAYS
-        ? `${spec} se quedó sin cuota y ya hubo ${MAX_RELAYS} relevos seguidos. Elige otro modelo o espera a que vuelva la cuota.`
-        : `${spec} se quedó sin cuota y no hay otro modelo con cuota para relevarlo. Escribe cuando vuelva la cuota o elige otro modelo.` });
+        ? `${spec} ${why} y ya hubo ${MAX_RELAYS} relevos seguidos. Elige otro modelo o vuelve a escribir.`
+        : `${spec} ${why} y no hay otro modelo con cuota para relevarlo. Vuelve a escribir o elige otro modelo.` });
     writeChats(d);
     notifyChange();
     logDebug({ src: "chat", op: "brain_relay", ok: false, error: "sin relevo", meta: { agentId: id, from: spec } });
@@ -722,13 +733,14 @@ function relayBrain(id, { spec, partial = "", relayDepth = 0 }) {
   a.model = pick.model;
   a.cliSessionId = "";
   a.messages.push({ id: "m" + Date.now().toString(36) + "s", role: "system", kind: "relay", ts: now,
-    text: `${spec} se quedó sin cuota. Sigue ${pick.spec}.` });
+    text: `${spec} ${why}. Sigue ${pick.spec}.` });
   a.updatedAt = now;
   writeChats(d);
   notifyChange();
   logDebug({ src: "chat", op: "brain_relay", ok: true, meta: { agentId: id, from: spec, to: pick.spec, depth: relayDepth + 1 } });
   const text = [
-    `Relevo de compositor: ${spec} se quedó sin cuota a mitad de su turno y tú (${pick.spec}) lo sustituyes en este grupo.`,
+    `Relevo de compositor: ${spec} ${why} a mitad de su turno y tú (${pick.spec}) lo sustituyes en este grupo.`,
+    reason === "crash" && error ? `Error del CLI: ${String(error).slice(0, 300)}` : "",
     lastUser?.text ? `Lo último que se le pidió: «${String(lastUser.text).slice(0, 1500)}»` : "",
     partial.trim() ? `Lo que alcanzó a responder antes de cortarse:\n${partial.trim().slice(-2500)}` : "No alcanzó a responder nada.",
     `Revisa el estado real antes de seguir (node plan/cli.js, node plan/cli.js board --grupo ${a.hiveId}) y continúa desde donde se quedó; no repitas lo que ya esté hecho.`,
