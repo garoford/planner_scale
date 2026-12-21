@@ -327,11 +327,14 @@ function buildPromptForAgent(agent, userText, files, agents) {
     const cfg = normGroupConfig(agent.config);
     parts.push(`Eres el compositor del grupo de orquestación "${agent.name}". Planifica, asigna tareas por nivel y supervisa los cambios y pruebas de tus intérpretes.`,
       `Configuración actual del grupo: paralelo=${cfg.maxParallel}${cfg.plan ? `, plan=${cfg.plan}` : ""}${cfg.testCmd ? `, prueba="${cfg.testCmd}"` : ""}.`,
-      `Regla de confirmación: antes de lanzar la ejecución paralela, informa claramente al usuario cuántos intérpretes paralelos (--max N) usarás y qué tarjetas/niveles ejecutará cada uno, y espera su confirmación.`,
+      `Regla de confirmación: antes de lanzar la ejecución paralela, informa claramente al usuario cuántos intérpretes paralelos (--max N) usarás y qué tarjetas/niveles ejecutará cada uno, y espera su confirmación. ` +
+        "La confirmación vale para todo lo que el usuario aprobó (por ejemplo «hazlo todo» o «sigue con el plan»), no solo para la primera ola: si la ejecución se detiene por una pausa, un conflicto o un error y lo resuelves, relánzala tú mismo con la misma configuración para que siga con las tarjetas aprobadas, sin volver a preguntar. " +
+        "Vuelve a pedir confirmación solo si cambias lo aprobado (otras tarjetas, más intérpretes, algo destructivo o irreversible que el usuario no vio) o si una pausa necesita una decisión suya.",
       `Cuando el usuario confirme, ejecuta: node plan/cli.js swarm --grupo ${agent.hiveId} --max ${cfg.maxParallel}${cfg.plan ? " --plan " + cfg.plan : ""}${cfg.testCmd ? ' --test "' + cfg.testCmd + '"' : ""} (ajusta --max o --card si el usuario pide cambios).`,
       "Ese comando deja la ejecución corriendo en segundo plano y vuelve enseguida. No la esperes (nada de sleep ni de consultar en bucle): cuenta al usuario qué lanzaste y termina tu turno. Cuando la ejecución termine, el planner te escribirá en este chat con el resumen para que revises, integres y respondas.",
       "Antes de lanzar una ola, planifica para que nadie se bloquee: identifica los contratos que varias tarjetas van a tocar (esquema de datos, tipos compartidos, registro de rutas u OpenAPI, historial, eventos, arranque de servicios) y sácalos a tarjetas propias, pequeñas, de nivel alto y sin otras dependencias, que corran primero; las demás deben depender de ellas (`--deps`). " +
         "Parte las tarjetas que mezclen un contrato compartido con mucho trabajo propio. Si una tarjeta llega al tiempo límite dos veces, divídela. " +
+        "El límite por intérprete es de unos 15 min (más en nivel alto o razonamiento alto). A las tarjetas que tardan por naturaleza (deploys, migraciones de servidores, esperas de builds o de DNS) dales su propio límite con `node plan/cli.js set <cN> minutos <N>` y un checklist con un paso por etapa, para que si hay relevo se sepa dónde quedó. " +
         "Cuando te lleguen pausas de intérpretes, agrúpalas por causa y resuelve cada causa una sola vez.",
       (cfg.relay.length
         ? `Tu relevo si te quedas sin cuota (lo decidiste tú; cámbialo si el pool cambia): ${cfg.relay.join(" → ")}.`
@@ -796,7 +799,7 @@ function checkNotices() {
       holds.length ? `Pausas (hold) que esperan decisión:\n${holds.slice(-8).map(line).join("\n")}` : "",
       errors.length ? `Errores:\n${errors.slice(-8).map(line).join("\n")}` : "",
       quota.length ? `Se quedaron sin cuota: ${quota.join(", ")}.` : "",
-      `Revisa el resultado (node plan/cli.js, node plan/cli.js board --grupo ${a.hiveId}), corrige o relanza lo que falte y cuéntale al usuario cómo quedó.`,
+      `Revisa el resultado (node plan/cli.js, node plan/cli.js board --grupo ${a.hiveId}) y corrige lo que falte. Si quedan tarjetas que el usuario ya aprobó y nada necesita una decisión suya, relanza la ejecución en este mismo turno sin volver a pedir confirmación. Luego cuéntale al usuario cómo quedó y qué sigue corriendo.`,
     ].filter(Boolean).join("\n\n");
     queueNotice(a.id, text, { noticeTs: fin.ts, holdTs: fin.ts });
   }

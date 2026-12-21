@@ -10,7 +10,7 @@
 //   node plan/cli.js paso <id> "texto"   añade un paso al checklist
 //   node plan/cli.js nota <id> "texto"   añade una línea a las notas (tarjeta, flujo o decisión)
 //   node plan/cli.js nueva "título" --col <listo|definir|ideas…> [--area back] [--fase f1] [--prio alta]
-//        [--tier alto|medio|bajo] [--effort bajo|medio|alto|max] [--modelos cli:modelo,…] [--deps c1,c2] [--scope src/a/**,src/b/**] [--nota "…"] [--flujo fl1] [--plan pagos]
+//        [--tier alto|medio|bajo] [--effort bajo|medio|alto|max] [--minutos N] [--modelos cli:modelo,…] [--deps c1,c2] [--scope src/a/**,src/b/**] [--nota "…"] [--flujo fl1] [--plan pagos]
 //   node plan/cli.js decidir "decisión" [--por "motivo"] [--area id] [--ref enlace|ruta] [--tarjeta c7]
 //   node plan/cli.js adjuntar <id> "ruta" ["ruta"…]   adjunta capturas o PDF a una tarjeta
 //   node plan/cli.js limpiar             borra los adjuntos que ya no usa ninguna tarjeta
@@ -105,6 +105,7 @@ function problems(S) {
     if (!["alta", "media", "baja"].includes(c.priority)) out.push(`${c.id}: prioridad "${c.priority}" inválida`);
     if (c.tier && !TIERS.includes(c.tier)) out.push(`${c.id}: tier "${c.tier}" inválido (usa alto, medio o bajo)`);
     if (c.effort && !EFFORTS.includes(c.effort)) out.push(`${c.id}: effort "${c.effort}" inválido (usa bajo, medio, alto o max)`);
+    if (c.minutes != null && !(Number.isInteger(c.minutes) && c.minutes >= 1 && c.minutes <= MAX_CARD_MIN)) out.push(`${c.id}: minutes debe ser un entero de 1 a ${MAX_CARD_MIN}`);
     if (c.models && (!Array.isArray(c.models) || c.models.some((m) => !SPEC_RE.test(m)))) out.push(`${c.id}: models debe ser una lista de cli:modelo`);
     if (c.depends && !Array.isArray(c.depends)) out.push(`${c.id}: depends debe ser una lista de ids`);
     else for (const dep of c.depends || []) {
@@ -138,6 +139,13 @@ const item = (S, id) => {
   const d = S.decisions.find((x) => x.id === id); if (d) return ["dec", d];
   die(`"${id}" no existe`);
 };
+// Tiempo límite propio de una tarjeta (minutos por intérprete), para trabajo que tarda: deploys, migraciones, esperas.
+const MAX_CARD_MIN = 240;
+const parseMinutes = (v) => {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > MAX_CARD_MIN) die(`minutos "${v}" inválido (entero de 1 a ${MAX_CARD_MIN}, o "" para el automático)`);
+  return n;
+};
 const cardLine = (S, c) => {
   const d = c.checklist.filter((x) => x.done).length, n = c.checklist.length;
   const bits = [
@@ -146,6 +154,7 @@ const cardLine = (S, c) => {
     phaseName(S, c.phase),
     c.tier ? "tier " + c.tier : "",
     c.effort ? "raz. " + c.effort : "",
+    c.minutes ? `límite ${c.minutes} min` : "",
     (c.models || []).length ? "modelos " + c.models.join(",") : "",
     c.priority !== "media" ? c.priority : "",
     (c.depends || []).length ? "dep " + c.depends.join(",") : "",
@@ -584,7 +593,8 @@ function writeAndWarn(S) {
       }
       case "nueva": {
         const c0 = flag("col"), a = flag("area"), fa = flag("fase"), pr = flag("prio"), no = flag("nota"), fl = flag("flujo"), pl = flag("plan");
-        const ti = flag("tier"), ef = flag("effort"), dp = flag("deps"), sc = flag("scope"), mo = flag("modelos");
+        const ti = flag("tier"), ef = flag("effort"), dp = flag("deps"), sc = flag("scope"), mo = flag("modelos"), mi = flag("minutos");
+        const minutes = mi ? parseMinutes(mi) : 0;
         const title = args[0] || die('falta título: nueva "título" --col <columna>');
         if (!c0) die("--col es obligatorio. «listo» = ya decidido · «definir» = espera decisión del usuario (con --nota \"Falta decidir: …\") · «ideas» = sin compromiso.");
         if (col(S, c0).id === "definir" && !/^Falta decidir:/.test(no || "")) die('En «definir» la nota debe empezar por «Falta decidir: …». Si ya está decidido, usa --col listo.');
@@ -608,6 +618,7 @@ function writeAndWarn(S) {
           checklist: [],
           ...(ti ? { tier: ti } : {}),
           ...(effNorm ? { effort: effNorm } : {}),
+          ...(minutes ? { minutes } : {}),
           ...(mo && parseModels(mo).length ? { models: parseModels(mo) } : {}),
           ...(deps.length ? { depends: deps } : {}),
           ...(scope.length ? { scope } : {}),
@@ -670,6 +681,12 @@ function writeAndWarn(S) {
           if (v && !eff) die(`effort "${v}" inválido (usa: bajo, medio, alto, max o "")`);
           if (eff) x.effort = eff; else delete x.effort;
           writeAndWarn(S); console.log(`✓ ${x.id}.effort = ${x.effort || "(automático)"}`);
+          break;
+        }
+        if (kind === "card" && (k === "minutos" || k === "minutes")) {
+          const n = v ? parseMinutes(v) : 0;
+          if (n) x.minutes = n; else delete x.minutes;
+          writeAndWarn(S); console.log(`✓ ${x.id}.minutos = ${n || "(automático según nivel y razonamiento)"}`);
           break;
         }
         if (kind === "card" && (k === "modelos" || k === "models")) {

@@ -2517,6 +2517,7 @@ function cardHTML(c) {
       ${where}
       ${c.tier ? `<span class="tier-tag" data-t="${esc(c.tier)}" title="Nivel de modelo">Nivel ${c.tier === "alto" ? "alto" : c.tier === "medio" ? "medio" : "bajo"}</span>` : ""}
       ${c.effort ? `<span title="Nivel de razonamiento">Raz. ${c.effort === "max" ? "máx" : esc(c.effort)}</span>` : ""}
+      ${c.minutes ? `<span title="Tiempo límite de cada intérprete en esta tarjeta">${c.minutes} min</span>` : ""}
       ${(c.depends || []).length ? `<span title="Depende de ${esc(c.depends.join(", "))}">Dep. ${esc(c.depends.join(","))}</span>` : ""}
       ${c.lease?.runner ? `<span class="lease-tag" title="Ejecutando en ${esc(c.lease.runner)}">${esc(c.lease.runner)}</span>` : ""}
       ${n ? `<span class="${done === n ? "full" : ""}">${I.check}${done}/${n}</span>` : ""}

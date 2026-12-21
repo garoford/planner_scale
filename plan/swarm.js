@@ -54,6 +54,7 @@ const TIMEOUT_FACTOR = { tier: { alto: 1.5, medio: 1, bajo: 1 }, effort: { bajo:
 // Tarjetas que suelen tardar: piden más margen de cuota para no cortarse a la mitad.
 const isLongCard = (card) => card.tier === "alto" || ["alto", "max"].includes(card.effort);
 function cardTimeoutMs(card, baseMs) {
+  if (Number.isInteger(card.minutes) && card.minutes > 0) return card.minutes * 60 * 1000;
   const f = (TIMEOUT_FACTOR.tier[card.tier || "medio"] || 1) * (TIMEOUT_FACTOR.effort[card.effort || "medio"] || 1);
   return Math.round(baseMs * Math.min(3, f));
 }
@@ -72,7 +73,7 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
     lines.push(
       handoff.reason === "timeout" ? "\n## Relevo por tiempo límite" : "\n## Relevo por cuota (handoff en caliente)",
       handoff.reason === "timeout"
-        ? `El agente anterior (${handoff.prevRunner}) llegó al tiempo límite sin terminar esta tarjeta. Ve directo a lo que falta y no repitas exploración ya hecha.`
+        ? `El agente anterior (${handoff.prevRunner}) llegó al tiempo límite sin terminar esta tarjeta. Lee primero las notas de la tarjeta (las líneas «Avance:» dicen lo que ya hizo, también fuera del worktree), comprueba ese estado y ve directo a lo que falta: no repitas lo hecho ni la exploración.`
         : `El agente anterior (${handoff.prevRunner}) se quedó sin tokens/cuota a mitad de esta tarjeta.`,
       handoff.hadChanges
         ? (ws?.inPlace
@@ -99,6 +100,7 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
     "\n## Reglas del intérprete (orquestación)",
     ...workplaceRules(card, ws),
     `- Marca cada paso del checklist en cuanto lo termines: node "${cliPath}" check ${card.id} <n> (por número). Antes de terminar, ejecuta node "${cliPath}" ver ${card.id} y confirma que todo lo hecho está marcado: la tarjeta solo pasa a Hecho con todos los pasos marcados.`,
+    "- Si trabajas fuera de tu worktree (servidores, producción, otros repos o carpetas), lo que hagas allí no queda en tu rama: después de cada paso deja node \"" + cliPath + "\" nota " + card.id + " \"Avance: <qué hiciste, dónde y en qué estado quedó>\". Si te relevan, el siguiente sigue desde esas notas en vez de repetirlo.",
     `- Si un paso no puedes hacerlo (por ejemplo, una revisión visual sin navegador), no lo marques: deja node "${cliPath}" nota ${card.id} "Paso <n> pendiente: <motivo>" y sigue con el resto.`,
     `- Para publicar contratos o hallazgos: node "${cliPath}" post contract "…" --tarjeta ${card.id}`,
     `- Si algo bloquea la tarea o falta una decisión del usuario, NO improvises: ejecuta node "${cliPath}" hold ${card.id} "Falta: <contrato, función o archivo exacto> · Dónde: <ruta> · Para: <qué necesitas hacer con ello>" y detente. Sé concreto: el compositor junta las pausas con la misma causa y las resuelve de una vez.`,
@@ -798,12 +800,12 @@ async function runSwarm(opts = {}) {
           if (c) { delete c.lease; c.col = "listo"; }
         });
         if (alt) {
-          appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Tiempo límite (${mins} min). ${hadChanges ? "Avance conservado; " : ""}sigue otro modelo. Log: ${path.relative(repoRoot, logFile)}` });
+          appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Tiempo límite (${mins} min). ${hadChanges ? "Avance conservado; " : ""}sigue otro modelo. Si la tarjeta tarda por naturaleza (deploys, migraciones, esperas), súbele el límite: node plan/cli.js set ${card.id} minutos <N>. Log: ${path.relative(repoRoot, logFile)}` });
           stats.retried++;
           stats.handoffs++;
           log(`↻ [${card.id}] ${runner.spec} llegó al tiempo límite (${mins}m); ${hadChanges ? "avance conservado, " : ""}sigue otro modelo`);
         } else {
-          appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Tiempo límite (${mins} min) y sin más modelos que probar.${hadChanges ? ` ${ws.inPlace ? " El avance queda en los archivos." : ` El avance queda en la rama plan/${card.id}.`}` : ""} Divide la tarjeta o súbele el razonamiento.` });
+          appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Tiempo límite (${mins} min) y sin más modelos que probar.${hadChanges ? ` ${ws.inPlace ? " El avance queda en los archivos." : ` El avance queda en la rama plan/${card.id}.`}` : ""} Divide la tarjeta en pasos más cortos o súbele el límite (node plan/cli.js set ${card.id} minutos <N>).` });
           failedCards.add(card.id);
           stats.failed++;
           log(`✗ [${card.id}] tiempo límite en ${runner.spec} (${mins}m)`);
