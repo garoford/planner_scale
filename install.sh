@@ -33,7 +33,10 @@ if [ -n "${PLANNER_SRC:-}" ]; then
   note "$src"
 else
   note "GitHub · $REPO · $REF"
-  curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$REF" -o "$tmp/source.tgz" || fail "No se pudo descargar Planner."
+  # Sin límites, una conexión que GitHub deja sin respuesta cuelga el instalador para siempre.
+  curl -fsSL --connect-timeout 15 --speed-limit 1024 --speed-time 20 --max-time 180 --retry 3 --retry-delay 2 \
+    "https://codeload.github.com/$REPO/tar.gz/$REF" -o "$tmp/source.tgz" ||
+    fail "No se pudo descargar Planner. Revisa la conexión y vuelve a ejecutar el instalador."
   tar -xzf "$tmp/source.tgz" -C "$tmp" || fail "No se pudo extraer la descarga."
   src=$(find "$tmp" -mindepth 2 -maxdepth 2 -type d -name plan | head -n 1)
 fi
