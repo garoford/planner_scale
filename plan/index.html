@@ -1116,6 +1116,12 @@ sl-button[hidden], sl-icon-button[hidden], sl-input[hidden] { display: none !imp
   border-radius: 7px; background: transparent; color: var(--ink-2);
 }
 .hive .roster-row.interp-row:hover { background: var(--hover); color: var(--ink); }
+/* El intérprete abierto se marca igual que el compositor activo: el gris del hover no basta para distinguirlo */
+.hive .roster-row.interp-row[aria-current="true"] {
+  background: color-mix(in srgb, var(--accent) 9%, var(--surface)); color: var(--ink);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, var(--line));
+}
+.hive .roster-row.interp-row[aria-current="true"] .nm > span { font-weight: 650; }
 .hive .roster-row.interp-row[data-st="running"] .role-ico.is-interp {
   background: color-mix(in srgb, var(--run) 16%, transparent);
   color: var(--run);
