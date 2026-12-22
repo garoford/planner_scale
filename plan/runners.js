@@ -457,6 +457,8 @@ function readRunners() {
     d.classified = Boolean(TIERS.some((t) => d.tiers[t].length > 0));
     expireCooldowns(d);
     syncGrokOthers(d);
+    const grok = d.clis.find((c) => c.id === "grok");
+    if (grok) shareGrokOthers(d, grok);
     return d;
   } catch {
     return defaultData();
@@ -725,6 +727,44 @@ function learnedWindows(c, fresh = []) {
     !fresh.some((f) => f.group === q.group && f.window === q.window));
 }
 
+// La cuota es de la cuenta, no del proyecto: lo que un proyecto aprende de un error de límite (o de «Reactivar»)
+// vale para todos los del mismo usuario. Se comparte en su HOME; si no se puede leer o escribir, cada proyecto
+// sigue con lo suyo. Manda siempre lo más reciente. { grok: { out, resetAt, at } }
+const SHARED_FILE = path.join(HOME, ".cache", "planner_scale", "cuotas.json");
+function readShared() {
+  const s = readJsonSafe(SHARED_FILE)?.grok;
+  return s && s.at && !(s.out && !(Date.parse(s.resetAt) > Date.now())) ? s : null;
+}
+function writeShared(grok) {
+  try {
+    fs.mkdirSync(path.dirname(SHARED_FILE), { recursive: true });
+    const tmp = `${SHARED_FILE}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ grok }) + "\n");
+    fs.renameSync(tmp, SHARED_FILE);
+  } catch {}
+}
+function shareGrokOthers(d, c) {
+  const isWin = (q) => q.learned && q.group === GROK_OTHER_GROUP;
+  const win = (c.quota || []).find((q) => isWin(q) && Date.parse(q.resetAt) > Date.now());
+  const shared = readShared();
+  if (win && (!shared || (win.at || "") > shared.at)) {
+    win.at ||= new Date().toISOString();
+    return writeShared({ out: true, resetAt: win.resetAt, at: win.at });
+  }
+  if (!shared || shared.at === win?.at) return;
+  c.quota = (c.quota || []).filter((q) => !isWin(q));
+  if (shared.out) {
+    if ((c.models || []).some((m) => m !== "default" && !isGrokNative(m)))
+      c.quota.push({ group: GROK_OTHER_GROUP, window: "mensual", remainingPct: 0, usedPct: 100, resetAt: shared.resetAt, learned: true, at: shared.at });
+  } else if (win) {
+    // Otro proyecto los reactivó después: aquí también vuelven.
+    for (const [k, st] of Object.entries(d.state || {})) {
+      const p = parseSpec(k);
+      if (p.cli === "grok" && !isGrokNative(p.model) && st.status === "cooldown" && st.reason === "quota") { st.status = "ready"; st.cooldownUntil = null; st.reason = ""; }
+    }
+  }
+}
+
 // Los modelos de terceros de grok comparten un solo límite mensual: si uno está sin cuota, lo están todos.
 // Se comprueba en cada lectura, por si el dato del grupo se perdió y solo quedó la pausa de un modelo.
 function syncGrokOthers(d) {
@@ -765,7 +805,8 @@ function learnQuotaExhausted(d, spec, output, untilIso) {
     for (const q of c.quota) if (q.group === group) q.remainingPct = 0;
     if (c.quota.some((q) => q.group === group)) return true;
   }
-  c.quota.push({ group, window: "mensual", remainingPct: 0, usedPct: 100, resetAt, learned: true });
+  c.quota.push({ group, window: "mensual", remainingPct: 0, usedPct: 100, resetAt, learned: true, at: new Date().toISOString() });
+  if (group === GROK_OTHER_GROUP) shareGrokOthers(d, c);
   return true;
 }
 
@@ -1425,6 +1466,7 @@ function markReady(spec) {
   const cleared = (c?.quota || []).filter((q) => q.learned && quotaApplies(cli, model, q));
   if (cleared.length) {
     c.quota = c.quota.filter((q) => !cleared.includes(q));
+    if (cleared.some((q) => q.group === GROK_OTHER_GROUP)) writeShared({ out: false, at: new Date().toISOString() });
     for (const [k, other] of Object.entries(d.state || {})) {
       const o = parseSpec(k);
       if (o.cli === cli && other.status === "cooldown" && other.reason === "quota" && cleared.some((q) => quotaApplies(cli, o.model, q))) {

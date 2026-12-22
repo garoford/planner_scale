@@ -60,7 +60,7 @@ test("un modelo que pide créditos aparte cuenta como sin cuota y descansa un d�
 
 /* ---------- Cuota de los terceros de grok ---------- */
 const en = (h) => new Date(Date.now() + h * 3600 * 1000).toISOString();
-const conGrok = (t, { quota, state }) => {
+const conGrok = (t, { quota, state, home = "" }) => {
   const fs = require("fs"), os = require("os"), path = require("path");
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "planner-prueba-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -77,7 +77,7 @@ esac
   const specs = ["grok:gpt-x", "grok:claude-x", "grok:grok-4"];
   fs.writeFileSync(path.join(dir, "plan/data/runners.json"), JSON.stringify({ version: 1, scannedAt: en(0), clis: [{ id: "grok", name: "Grok", bin: "grok", auth: true, models: ["grok-4", "gpt-x", "claude-x"], quota, quotaAt: en(0) }], tiers: { alto: specs, medio: [], bajo: [] }, rankings: {}, state }));
   const { execFileSync } = require("child_process");
-  return (code) => JSON.parse(execFileSync(process.execPath, ["-e", `const r=require("./plan/runners.js");(async()=>{${code}})().then(x=>console.log(JSON.stringify(x)))`], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: path.join(dir, "bin") + ":/usr/bin:/bin" } }));
+  return (code) => JSON.parse(execFileSync(process.execPath, ["-e", `const r=require("./plan/runners.js");(async()=>{${code}})().then(x=>console.log(JSON.stringify(x)))`], { cwd: dir, encoding: "utf8", env: { ...process.env, HOME: home || dir, PATH: path.join(dir, "bin") + ":/usr/bin:/bin" } }));
 };
 const PROPIOS = (h) => ({ group: "Modelos Grok", window: "mensual", remainingPct: 92, resetAt: en(h) });
 const RESTA = 'const d=r.readRunners();return ["gpt-x","claude-x","grok-4"].map(m=>r.quotaForSpec(d,"grok:"+m)?.remainingPct??null)';
@@ -114,5 +114,40 @@ test("grok: si solo quedó la pausa de un modelo, se recupera para el grupo y vu
 
 test("grok: una pausa que no es de cuota no afecta a los demás", (t) => {
   const go = conGrok(t, { quota: [PROPIOS(30)], state: { "grok:claude-x": { status: "cooldown", reason: "manual", cooldownUntil: en(3) } } });
+  assert.deepEqual(go(RESTA), [null, null, 92]);
+});
+
+test("grok: lo que aprende un proyecto vale para los demás del mismo usuario, y reactivar también", (t) => {
+  const fs = require("fs"), os = require("os"), path = require("path");
+  const casa = () => { const h = fs.mkdtempSync(path.join(os.tmpdir(), "planner-casa-")); t.after(() => fs.rmSync(h, { recursive: true, force: true })); return h; };
+  const home = casa(), nuevo = () => conGrok(t, { quota: [PROPIOS(30)], state: {}, home });
+  const a = nuevo(), b = nuevo(), ajeno = conGrok(t, { quota: [PROPIOS(30)], state: {}, home: casa() });
+  const agotar = 'return r.markCooldown("grok:gpt-x",{reason:"quota",output:"usage limit"})';
+  a(agotar);
+  assert.deepEqual(b(RESTA), [0, 0, 92]);
+  assert.deepEqual(ajeno(RESTA), [null, null, 92]);
+  // Un proyecto que se entera después y guarda su archivo no cambia nada.
+  b("await r.refreshQuotas({force:true});return 1");
+  assert.deepEqual(a(RESTA), [0, 0, 92]);
+  // Reactivar en uno los levanta en todos, también en el que tuvo el error.
+  b('return r.markReady("grok:claude-x")');
+  assert.deepEqual(b(RESTA), [null, null, 92]);
+  assert.deepEqual(a(RESTA), [null, null, 92]);
+  assert.equal(a('return r.readRunners().state["grok:gpt-x"].status'), "ready");
+  // Y si vuelve a fallar, manda lo último.
+  b(agotar);
+  assert.deepEqual(a(RESTA), [0, 0, 92]);
+});
+
+test("grok: un dato compartido vencido o dañado no afecta", (t) => {
+  const fs = require("fs"), os = require("os"), path = require("path");
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "planner-casa-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const f = path.join(home, ".cache/planner_scale/cuotas.json");
+  fs.mkdirSync(path.dirname(f), { recursive: true });
+  const go = conGrok(t, { quota: [PROPIOS(30)], state: {}, home });
+  fs.writeFileSync(f, JSON.stringify({ grok: { out: true, resetAt: en(-1), at: en(-50) } }));
+  assert.deepEqual(go(RESTA), [null, null, 92]);
+  fs.writeFileSync(f, "{roto");
   assert.deepEqual(go(RESTA), [null, null, 92]);
 });
