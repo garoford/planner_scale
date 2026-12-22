@@ -64,8 +64,13 @@ const PORT_START = Number(process.env.PLANNER_PORT_START) || 21000;
 
 function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handoff = null, portBase = 0, ws = null }) {
   const cliPath = path.join(PROJECT_ROOT, "plan", "cli.js");
+  const chain = card.chain || [card];
+  const tramo = chain.length > 1;
+  const idRef = tramo ? "<id>" : card.id;
   const lines = [
-    `Ejecuta la tarjeta #${card.id}: ${card.title}`,
+    tramo
+      ? `Ejecuta en este orden las tarjetas ${chain.map((c) => "#" + c.id).join(" → ")}. Es un tramo: cada una depende de la anterior, así que las haces tú seguidas, en el mismo ${ws?.inPlace ? "lugar" : "worktree"}, y se integran juntas al final. Termina cada tarjeta (todos sus pasos marcados) antes de empezar la siguiente.`
+      : `Ejecuta la tarjeta #${card.id}: ${card.title}`,
     `Nivel: ${card.tier || "medio"}${card.effort ? ` · Razonamiento: ${card.effort}` : ""} · Prioridad: ${card.priority || "media"}`,
     card.scope?.length ? `Scope exclusivo (Single Owner, no modifiques archivos fuera de estas rutas): ${card.scope.join(", ")}` : "Scope: exclusivo (sin solape paralelo).",
   ];
@@ -87,10 +92,13 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
       "Tu rama ya trae commits de un intento anterior de esta tarjeta (quedó sin integrar: lee en las notas el motivo, p. ej. un «Error en verificación»). Revisa `git log` y `git diff` contra la rama base, conserva lo hecho, corrige lo que falló y completa los pasos pendientes del checklist: no la rehagas desde cero.",
     );
   }
-  if (card.notes) lines.push(`\n## Notas de la tarjeta\n${card.notes}`);
-  if (card.checklist?.length) {
-    lines.push("\n## Checklist");
-    card.checklist.forEach((s, i) => lines.push(`${i + 1}. [${s.done ? "x" : " "}] ${s.t}`));
+  for (const c of chain) {
+    if (tramo) lines.push(`\n## Tarjeta #${c.id}: ${c.title}`);
+    if (c.notes) lines.push(tramo ? `### Notas\n${c.notes}` : `\n## Notas de la tarjeta\n${c.notes}`);
+    if (c.checklist?.length) {
+      lines.push(tramo ? `### Checklist de #${c.id}` : "\n## Checklist");
+      c.checklist.forEach((s, i) => lines.push(`${i + 1}. [${s.done ? "x" : " "}] ${s.t}`));
+    }
   }
   if (plan.decisions?.length) {
     lines.push("\n## Decisiones vigentes (respétalas, no las contradigas)");
@@ -104,11 +112,11 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
   lines.push(
     "\n## Reglas del intérprete (orquestación)",
     ...workplaceRules(card, ws),
-    `- Marca cada paso del checklist en cuanto lo termines: node "${cliPath}" check ${card.id} <n> (por número). Antes de terminar, ejecuta node "${cliPath}" ver ${card.id} y confirma que todo lo hecho está marcado: la tarjeta solo pasa a Hecho con todos los pasos marcados.`,
-    "- Si trabajas fuera de tu worktree (servidores, producción, otros repos o carpetas), lo que hagas allí no queda en tu rama: después de cada paso deja node \"" + cliPath + "\" nota " + card.id + " \"Avance: <qué hiciste, dónde y en qué estado quedó>\". Si te relevan, el siguiente sigue desde esas notas en vez de repetirlo.",
-    `- Si un paso no puedes hacerlo (por ejemplo, una revisión visual sin navegador), no lo marques: deja node "${cliPath}" nota ${card.id} "Paso <n> pendiente: <motivo>" y sigue con el resto.`,
-    `- Para publicar contratos o hallazgos: node "${cliPath}" post contract "…" --tarjeta ${card.id}`,
-    `- Si algo bloquea la tarea o falta una decisión del usuario, NO improvises: ejecuta node "${cliPath}" hold ${card.id} "Falta: <contrato, función o archivo exacto> · Dónde: <ruta> · Para: <qué necesitas hacer con ello>" y detente. Sé concreto: el compositor junta las pausas con la misma causa y las resuelve de una vez.`,
+    `- Marca cada paso del checklist en cuanto lo termines: node "${cliPath}" check ${idRef} <n> (por número${tramo ? ", con el id de su tarjeta" : ""}). Antes de terminar, ejecuta node "${cliPath}" ver ${idRef} ${tramo ? "en cada tarjeta " : ""}y confirma que todo lo hecho está marcado: ${tramo ? "cada" : "la"} tarjeta solo pasa a Hecho con todos ${tramo ? "sus" : "los"} pasos marcados.`,
+    "- Si trabajas fuera de tu worktree (servidores, producción, otros repos o carpetas), lo que hagas allí no queda en tu rama: después de cada paso deja node \"" + cliPath + "\" nota " + idRef + " \"Avance: <qué hiciste, dónde y en qué estado quedó>\". Si te relevan, el siguiente sigue desde esas notas en vez de repetirlo.",
+    `- Si un paso no puedes hacerlo (por ejemplo, una revisión visual sin navegador), no lo marques: deja node "${cliPath}" nota ${idRef} "Paso <n> pendiente: <motivo>" y sigue con el resto.`,
+    `- Para publicar contratos o hallazgos: node "${cliPath}" post contract "…" --tarjeta ${idRef}`,
+    `- Si algo bloquea la tarea o falta una decisión del usuario, NO improvises: ejecuta node "${cliPath}" hold ${tramo ? "<id de la tarjeta bloqueada>" : card.id} "Falta: <contrato, función o archivo exacto> · Dónde: <ruta> · Para: <qué necesitas hacer con ello>" y detente.${tramo ? " Lo que ya terminaste de las tarjetas anteriores se integra igual." : ""} Sé concreto: el compositor junta las pausas con la misma causa y las resuelve de una vez.`,
     "- Antes de pausar, comprueba que lo que falta no está ya en el tablero como contrato o hallazgo de otra tarjeta.",
     portBase ? `- Otros intérpretes trabajan a la vez en esta máquina. Si levantas servicios para probar (servidor, base de datos, front…), usa SOLO puertos de tu rango ${portBase}–${portBase + 99} (variable de entorno PLANNER_PORT_BASE=${portBase}), nunca los puertos por defecto del proyecto; si el proyecto no deja elegir puerto, pásale el tuyo por variable de entorno o argumento. Apágalos al terminar.` : "",
     testCmd ? `- Antes de terminar, verifica tu trabajo ejecutando: ${testCmd}` : "- Verifica tu cambio antes de terminar.",
@@ -174,16 +182,60 @@ function findReadyCards(plan, { planFilter, cardFilter, inFlightCards, holds, al
       return 0;
     });
 
+  // Tramos: una tarjeta cuyo único sucesor solo espera por ella se ejecuta con él en el mismo intérprete.
+  const tramos = candidates.map((c) => (cardFilter ? null : tramoFrom(plan, c, { planFilter, heldCards, failedCards, doneIds })));
+
   // Selección sin solape de scope (Single Owner) frente a tarjetas en curso y entre candidatas
   const selected = [];
   const activeScopes = inFlightCards.map((c) => c.scope || []);
-  for (const c of candidates) {
+  for (const [i, c0] of candidates.entries()) {
+    const clash = (x) => activeScopes.some((other) => scopesOverlap(x.scope || [], other, { allowUnscoped }));
+    // Si el tramo choca con lo que ya corre pero la tarjeta sola no, va sola.
+    const c = tramos[i] && !clash(tramos[i]) ? tramos[i] : c0;
     const sc = c.scope || [];
-    if (activeScopes.some((other) => scopesOverlap(sc, other, { allowUnscoped }))) continue;
+    if (clash(c)) continue;
     selected.push(c);
     activeScopes.push(sc);
   }
   return selected;
+}
+
+// Tramo: si la única tarjeta pendiente que depende de esta solo espera por ella (y por las anteriores del
+// tramo), correrla aparte no gana paralelismo: tendría que esperar su integración y un intérprete nuevo que
+// relea el repo. Va seguida en el mismo intérprete, worktree e integración. PLANNER_TRAMO_MAX=1 lo desactiva.
+const TRAMO_MAX = Math.max(1, Math.min(8, Number(process.env.PLANNER_TRAMO_MAX) || 4));
+const TIER_RANK = { bajo: 0, medio: 1, alto: 2 };
+const EFFORT_RANK = { bajo: 0, medio: 1, alto: 2, max: 3 };
+const sameList = (a = [], b = []) => a.length === b.length && a.every((x, i) => x === b[i]);
+
+function tramoFrom(plan, lead, { planFilter, heldCards, failedCards, doneIds, max = TRAMO_MAX }) {
+  const chain = [lead];
+  const inChain = new Set([lead.id]);
+  const pending = plan.cards.filter((c) => !doneIds.has(c.id) && (!planFilter || c.plan === planFilter));
+  const scoped = Boolean((lead.scope || []).filter(Boolean).length);
+  while (chain.length < max) {
+    const last = chain[chain.length - 1];
+    const next = pending.filter((c) => (c.depends || []).includes(last.id));
+    if (next.length !== 1) break; // nadie más, o varias que pueden correr en paralelo: el tramo acaba aquí
+    const y = next[0];
+    if (y.col !== "listo" || heldCards.has(y.id) || failedCards.has(y.id) || inChain.has(y.id)) break;
+    if ((y.depends || []).some((d) => !doneIds.has(d) && !inChain.has(d))) break;
+    // Mismo modo de trabajo (worktree o carpeta) y sin modelos fijados distintos por el compositor.
+    if (Boolean((y.scope || []).filter(Boolean).length) !== scoped) break;
+    if ((y.models?.length || lead.models?.length) && !sameList(y.models, lead.models)) break;
+    chain.push(y);
+    inChain.add(y.id);
+  }
+  if (chain.length === 1) return null;
+  const pickMax = (key, rank, def) => chain.map((c) => c[key] || def).reduce((a, b) => ((rank[b] ?? 0) > (rank[a] ?? 0) ? b : a));
+  const effort = chain.some((c) => c.effort) ? pickMax("effort", EFFORT_RANK, "medio") : "";
+  return {
+    ...lead,
+    chain,
+    tier: pickMax("tier", TIER_RANK, "medio"),
+    ...(effort ? { effort } : {}),
+    scope: scoped ? [...new Set(chain.flatMap((c) => (c.scope || []).filter(Boolean)))] : [],
+  };
 }
 
 function releaseExpiredLeases(ttlMs, hiveId = "") {
@@ -497,7 +549,8 @@ async function runSwarm(opts = {}) {
       const why = !pick ? "" : pick.preferred ? " (elegido por el compositor)" : pick.tier !== tier ? ` (sube a ${pick.tier}: su nivel no tiene cuota)` : "";
       const repos = project.single ? null : await cardRepos(c);
       const whereStr = project.single ? "" : repos ? ` · repos: ${repos.map(repoLabel).join(", ")}` : " · en la carpeta del proyecto (sin repo que aislar)";
-      log(`  - [${c.id}] ${c.title} · tier ${tier}${efStr} → ${pick ? pick.spec + scStr + qStr + why : "SIN RUNNER CON CUOTA EN TIER " + tier + " NI SUPERIORES"} · scope: ${(c.scope || []).join(", ") || "exclusivo"}${whereStr}`);
+      const tramoStr = c.chain ? ` · tramo ${c.chain.map((x) => x.id).join(" → ")} (un intérprete, una integración)` : "";
+      log(`  - [${c.id}] ${c.title}${tramoStr} · tier ${tier}${efStr} → ${pick ? pick.spec + scStr + qStr + why : "SIN RUNNER CON CUOTA EN TIER " + tier + " NI SUPERIORES"} · scope: ${(c.scope || []).join(", ") || "exclusivo"}${whereStr}`);
     }
     return { ok: true, ready };
   }
@@ -510,6 +563,7 @@ async function runSwarm(opts = {}) {
   const exhaustedClisByCard = new Map(); // cardId -> Set(cliId)
   const handoffByCard = new Map(); // cardId -> { prevRunner, hadChanges }
   const failedCards = new Set();
+  const untouchedCards = new Set(); // tarjetas de un tramo que su intérprete dejó sin empezar (una segunda vez no se relanzan)
   const stats = { completed: 0, failed: 0, retried: 0, handoffs: 0, merges: 0 };
   let stopping = false;
   let mergeChain = Promise.resolve();
@@ -526,7 +580,7 @@ async function runSwarm(opts = {}) {
     log("Deteniendo ejecución…");
     for (const ch of activeChildren) killTree(ch, "SIGTERM");
     updatePlan((S) => {
-      for (const cid of workers.keys()) {
+      for (const cid of [...workers.values()].flatMap((w) => w.chain || [w.cardId])) {
         const c = S.cards.find((x) => x.id === cid);
         if (c && c.col === "curso") { delete c.lease; c.col = "listo"; }
       }
@@ -582,7 +636,10 @@ async function runSwarm(opts = {}) {
     return mergeChain;
   }
 
-  async function integrateWorktree({ card, runner, ws }) {
+  async function integrateWorktree({ card, runner, ws, cards = null }) {
+    // Las tarjetas que entran en esta integración: la sola, o las del tramo hechas en el mismo worktree.
+    const done = cards || card.chain || [card];
+    const doneIds = done.map((c) => c.id);
     const mergeStart = Date.now();
     const w = workers.get(card.id);
     if (w) { w.stage = "integrando"; syncState(true); }
@@ -590,10 +647,11 @@ async function runSwarm(opts = {}) {
     const branchName = `plan/${card.id}`;
 
     const backToReady = (extraNote) => updatePlan((S) => {
-      const c = S.cards.find((x) => x.id === card.id);
-      if (c) {
+      for (const id of doneIds) {
+        const c = S.cards.find((x) => x.id === id);
+        if (!c) continue;
         delete c.lease; c.col = "listo";
-        if (extraNote) c.notes = (c.notes ? c.notes + "\n" : "") + extraNote;
+        if (extraNote && id === card.id) c.notes = (c.notes ? c.notes + "\n" : "") + extraNote;
       }
     });
     const fail = async (kind, msg, note) => {
@@ -610,7 +668,8 @@ async function runSwarm(opts = {}) {
       const diff = await execGit(["diff", "--cached", "--quiet"], r.wtPath);
       if (!diff.ok) {
         const c0 = Date.now();
-        const cm = await execGit(["commit", "-m", `plan(${card.id}): ${card.title}`], r.wtPath);
+        const msg = done.length > 1 ? `plan(${doneIds.join(",")}): ${done.map((c) => c.title).join(" · ")}` : `plan(${card.id}): ${card.title}`;
+        const cm = await execGit(["commit", "-m", msg], r.wtPath);
         logDebug({ src: "swarm", op: "commit", hiveId, card: card.id, runner: runner.spec, ok: cm.ok, ms: Date.now() - c0, ...(cm.ok ? {} : { error: cm.out }), ...(r.rel ? { meta: { repo: r.rel } } : {}) });
         if (!cm.ok) throw new Error(`commit falló${r.rel ? ` en ${r.rel}` : ""}: ${cm.out}`);
       }
@@ -689,32 +748,62 @@ async function runSwarm(opts = {}) {
     await cleanupWorkspace(ws, true);
     // Solo pasa a Hecho si el intérprete marcó todos los pasos. Si faltan, el código queda integrado
     // pero la tarjeta se pausa y el compositor decide (marcarlos, crear otra tarjeta o darla por hecha).
-    let pending = [];
+    // En un tramo cada tarjeta se juzga por su checklist; una que el intérprete ni empezó vuelve a Listo sin pausa.
+    const results = [];
     updatePlan((S) => {
-      const c = S.cards.find((x) => x.id === card.id);
       const doneCol = (S.columns[S.columns.length - 1] || {}).id || "hecho";
-      if (c) {
+      for (const id of doneIds) {
+        const c = S.cards.find((x) => x.id === id);
+        if (!c) continue;
         delete c.lease;
-        pending = (c.checklist || []).map((x, i) => ({ ...x, n: i + 1 })).filter((x) => !x.done);
+        const steps = (c.checklist || []).map((x, i) => ({ ...x, n: i + 1 }));
+        const pending = steps.filter((x) => !x.done);
+        const untouched = done.length > 1 && id !== card.id && steps.length > 0 && pending.length === steps.length;
         if (c.col !== "definir") c.col = pending.length ? "listo" : doneCol;
-        const tag = ws.inPlace ? `Hecho por ${runner.spec} en la carpeta del proyecto (sin commit)` : `Integrado por ${runner.spec} (${branchName}${ws.repos[0]?.rel ? ` en ${ws.repos.map((r) => r.rel).join(", ")}` : ""})`;
+        results.push({ id, title: c.title, pending, untouched });
+        if (untouched) continue;
+        const via = done.length > 1 ? `, tramo ${doneIds.join(" → ")}` : "";
+        const tag = ws.inPlace ? `Hecho por ${runner.spec} en la carpeta del proyecto (sin commit${via})` : `Integrado por ${runner.spec} (${branchName}${ws.repos[0]?.rel ? ` en ${ws.repos.map((r) => r.rel).join(", ")}` : ""}${via})`;
         if (!(c.notes || "").includes(tag)) c.notes = (c.notes ? c.notes + "\n" : "") + tag;
       }
     });
-    stats.completed++;
-    logDebug({ src: "swarm", op: "merge", hiveId, card: card.id, runner: runner.spec, tier: card.tier || "medio", ok: true, ms: Date.now() - mergeStart, meta: { pendingSteps: pending.length, inPlace: ws.inPlace, repos: ws.repos.map((r) => r.rel || ".") } });
     const verb = ws.inPlace ? "Terminada en" : "Integrada en";
-    appendBoard({ kind: "merge", card: card.id, runner: runner.spec, hiveId, msg: `${verb} ${where} (${card.title})${pending.length ? ` · ${pending.length === 1 ? "falta 1 paso" : `faltan ${pending.length} pasos`}` : ""}` });
-    if (pending.length) {
-      appendBoard({ kind: "hold", card: card.id, runner: runner.spec, agent: "interprete", hiveId,
-        msg: `${verb} ${where}, pero faltan pasos sin marcar: ${pending.map((x) => `${x.n}. ${x.t}`).join(" · ")}. Revisa sus notas: márcalos con check si ya se cumplen, crea una tarjeta para lo que falte, o pásala a hecho; luego unhold.` });
-      log(`✓ [${card.id}] ${ws.inPlace ? "terminada" : "integrada"} por ${runner.spec} · en pausa: ${pending.length === 1 ? "falta 1 paso" : `faltan ${pending.length} pasos`}`);
-    } else {
-      log(`✓ [${card.id}] ${ws.inPlace ? "terminada" : "integrada"} por ${runner.spec}`);
+    const faltan = (n) => (n === 1 ? "falta 1 paso" : `faltan ${n} pasos`);
+    for (const { id, title, pending, untouched } of results) {
+      if (untouched) {
+        const again = untouchedCards.has(id);
+        untouchedCards.add(id);
+        if (again) failedCards.add(id);
+        appendBoard({ kind: again ? "error" : "info", card: id, runner: runner.spec, hiveId, msg: again ? `Otra vez sin empezar en un tramo; queda en Listo y no se relanza en esta ejecución` : `Sin empezar en el tramo de #${card.id}; vuelve a Listo y se relanza` });
+        log(`· [${id}] sin empezar en el tramo; ${again ? "no se relanza" : "vuelve a Listo"}`);
+        continue;
+      }
+      stats.completed++;
+      logDebug({ src: "swarm", op: "merge", hiveId, card: id, runner: runner.spec, tier: card.tier || "medio", ok: true, ms: Date.now() - mergeStart, meta: { pendingSteps: pending.length, inPlace: ws.inPlace, repos: ws.repos.map((r) => r.rel || "."), ...(done.length > 1 ? { tramo: doneIds } : {}) } });
+      appendBoard({ kind: "merge", card: id, runner: runner.spec, hiveId, msg: `${verb} ${where} (${title})${done.length > 1 ? ` · tramo ${doneIds.join(" → ")}` : ""}${pending.length ? ` · ${faltan(pending.length)}` : ""}` });
+      if (pending.length) {
+        appendBoard({ kind: "hold", card: id, runner: runner.spec, agent: "interprete", hiveId,
+          msg: `${verb} ${where}, pero faltan pasos sin marcar: ${pending.map((x) => `${x.n}. ${x.t}`).join(" · ")}. Revisa sus notas: márcalos con check si ya se cumplen, crea una tarjeta para lo que falte, o pásala a hecho; luego unhold.` });
+        log(`✓ [${id}] ${ws.inPlace ? "terminada" : "integrada"} por ${runner.spec} · en pausa: ${faltan(pending.length)}`);
+      } else {
+        log(`✓ [${id}] ${ws.inPlace ? "terminada" : "integrada"} por ${runner.spec}`);
+      }
     }
   }
 
+  // Devuelve a Listo las tarjetas del intérprete que no terminó (todas las de su tramo).
+  const releaseCards = (ids, { onlyRunning = false } = {}) => updatePlan((S) => {
+    for (const id of ids) {
+      const c = S.cards.find((x) => x.id === id);
+      if (!c) continue;
+      delete c.lease;
+      if (!onlyRunning || c.col === "curso") c.col = "listo";
+    }
+  });
+
   async function runCardWorker(card, runner) {
+    const chain = card.chain || [card];
+    const ids = chain.map((c) => c.id);
     const tried = triedByCard.get(card.id) || new Set();
     tried.add(runner.spec);
     triedByCard.set(card.id, tried);
@@ -729,7 +818,8 @@ async function runSwarm(opts = {}) {
       slot,
       portBase,
       cardId: card.id,
-      title: card.title,
+      title: chain.length > 1 ? `${card.title} (+ ${ids.slice(1).map((i) => "#" + i).join(" ")})` : card.title,
+      ...(chain.length > 1 ? { chain: ids } : {}),
       tier: card.tier || "medio",
       effort: card.effort || "",
       runner: runner.spec,
@@ -742,13 +832,15 @@ async function runSwarm(opts = {}) {
 
     let ws = null;
     const branch = `plan/${card.id}`;
-    const cardTimeout = cardTimeoutMs(card, timeoutMs);
+    // Un tramo suma el tiempo de cada tarjeta: las hace seguidas.
+    const cardTimeout = chain.reduce((n, c) => n + cardTimeoutMs(c, timeoutMs), 0);
     try {
       updatePlan((S) => {
-        const c = S.cards.find((x) => x.id === card.id);
-        if (c) {
+        for (const id of ids) {
+          const c = S.cards.find((x) => x.id === id);
+          if (!c) continue;
           c.col = "curso";
-          c.lease = { runner: runner.spec, ...(card.effort ? { effort: card.effort } : {}), startedAt: new Date().toISOString(), ttlMs: cardTimeout + 5 * 60 * 1000 };
+          c.lease = { runner: runner.spec, ...(card.effort ? { effort: card.effort } : {}), ...(id !== card.id ? { tramo: card.id } : {}), startedAt: new Date().toISOString(), ttlMs: cardTimeout + 5 * 60 * 1000 };
         }
       });
 
@@ -769,7 +861,8 @@ async function runSwarm(opts = {}) {
       });
       const logFile = path.join(LOGS_DIR, hiveId, `${card.id}.log`);
       const via = runner.preferred ? ", elegido por el compositor" : runner.sameModel ? ", mismo modelo por otra cuenta" : "";
-      log(`→ [${card.id}] ${handoff ? "relevo" : "lanzada"} en ${runner.spec}${card.effort ? ` (raz. ${card.effort})` : ""} (${ws.inPlace ? "en la carpeta del proyecto, sin repo que aislar" : `worktree ${branch}${ws.repos[0]?.rel ? " en " + ws.repos.map((r) => r.rel).join(", ") : ""}`}${ws.reused ? ", avance conservado" : ""}${via})`);
+      if (chain.length > 1) appendBoard({ kind: "info", card: card.id, runner: runner.spec, hiveId, msg: `Tramo ${ids.join(" → ")}: cada una solo espera a la anterior, así que las hace un solo intérprete seguidas y se integran juntas` });
+      log(`→ [${ids.join("→")}] ${handoff ? "relevo" : chain.length > 1 ? "tramo lanzado" : "lanzada"} en ${runner.spec}${card.effort ? ` (raz. ${card.effort})` : ""} (${ws.inPlace ? "en la carpeta del proyecto, sin repo que aislar" : `worktree ${branch}${ws.repos[0]?.rel ? " en " + ws.repos.map((r) => r.rel).join(", ") : ""}`}${ws.reused ? ", avance conservado" : ""}${via})`);
       const res = await spawnRunnerProcess({
         cliObj: runner.cliObj,
         model: runner.model,
@@ -807,15 +900,21 @@ async function runSwarm(opts = {}) {
 
       // ¿El trabajador levantó un HOLD o movió la tarjeta a Por definir?
       const holdsNow = activeHolds(null, { hiveId });
-      const latestCard = readPlan().plan.cards.find((x) => x.id === card.id);
-      if (holdsNow.some((h) => h.card === card.id) || latestCard?.col === "definir") {
-        updatePlan((S) => {
-          const c = S.cards.find((x) => x.id === card.id);
-          if (c) { delete c.lease; if (c.col === "curso") c.col = "listo"; }
-        });
+      const latestCards = readPlan().plan.cards;
+      const stopAt = ids.findIndex((id) => holdsNow.some((h) => h.card === id) || latestCards.find((x) => x.id === id)?.col === "definir");
+      if (stopAt === 0) {
+        releaseCards(ids, { onlyRunning: true });
         await cleanupWorkspace(ws, true);
         handoffByCard.delete(card.id);
         log(`⏸ [${card.id}] pausada por HOLD/Por definir`);
+        return;
+      }
+      // En un tramo, si se pausa una tarjeta posterior, lo terminado antes se integra y el resto vuelve a Listo.
+      if (stopAt > 0) {
+        releaseCards(ids.slice(stopAt), { onlyRunning: true });
+        log(`⏸ [${ids[stopAt]}] pausada por HOLD/Por definir; se integra lo hecho en ${ids.slice(0, stopAt).join(", ")}`);
+        handoffByCard.delete(card.id);
+        await enqueueMerge({ card, runner, ws, cards: chain.slice(0, stopAt) });
         return;
       }
 
@@ -856,10 +955,7 @@ async function runSwarm(opts = {}) {
           hiveId,
           msg: `Sin cuota (cooldown ${cd.minutes} min). Cediendo al siguiente CLI del tier ${card.tier || "medio"}${hadChanges ? " conservando avance parcial" : ""}.`,
         });
-        updatePlan((S) => {
-          const c = S.cards.find((x) => x.id === card.id);
-          if (c) { delete c.lease; c.col = "listo"; }
-        });
+        releaseCards(ids);
         stats.retried++;
         stats.handoffs++;
         log(`↻ [${card.id}] ${runner.spec} sin cuota (${cd.minutes}m); cediendo al siguiente CLI del tier ${card.tier || "medio"}${hadChanges ? " (avance conservado)" : ""}`);
@@ -871,10 +967,7 @@ async function runSwarm(opts = {}) {
         const mins = Math.round(cardTimeout / 60000);
         const hadChanges = await saveProgress("timeout");
         const alt = tried.size < 3 && runners.pickRunner(card.tier || "medio", { exclude: [...tried], excludeClis: [runner.cli], minQuotaPct, allowFallbackTier: true, hiveId, prefer: card.models || [], long: isLongCard(card), sameModelAs: runner.spec });
-        updatePlan((S) => {
-          const c = S.cards.find((x) => x.id === card.id);
-          if (c) { delete c.lease; c.col = "listo"; }
-        });
+        releaseCards(ids);
         if (alt) {
           appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Tiempo límite (${mins} min). ${hadChanges ? "Avance conservado; " : ""}sigue otro modelo. Si la tarjeta tarda por naturaleza (deploys, migraciones, esperas), súbele el límite: node plan/cli.js set ${card.id} minutos <N>. Log: ${path.relative(repoRoot, logFile)}` });
           stats.retried++;
@@ -893,10 +986,7 @@ async function runSwarm(opts = {}) {
       if (!res.ok) {
         const why = `exit ${res.code}`;
         appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Falló (${why}). Log: ${path.relative(repoRoot, logFile)}` });
-        updatePlan((S) => {
-          const c = S.cards.find((x) => x.id === card.id);
-          if (c) { delete c.lease; c.col = "listo"; }
-        });
+        releaseCards(ids);
         await cleanupWorkspace(ws, true);
         handoffByCard.delete(card.id);
         const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried], minQuotaPct, allowFallbackTier: true, hiveId, prefer: card.models || [], long: isLongCard(card) });
@@ -916,10 +1006,7 @@ async function runSwarm(opts = {}) {
       await enqueueMerge({ card, runner, ws });
     } catch (err) {
       appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: err.message });
-      updatePlan((S) => {
-        const c = S.cards.find((x) => x.id === card.id);
-        if (c && c.col === "curso") { delete c.lease; c.col = "listo"; }
-      });
+      releaseCards(ids, { onlyRunning: true });
       if (ws) await cleanupWorkspace(ws, false);
       failedCards.add(card.id);
       stats.failed++;
@@ -937,7 +1024,8 @@ async function runSwarm(opts = {}) {
       releaseExpiredLeases(timeoutMs, hiveId);
       const { plan } = readPlan();
       const holds = activeHolds(null, { hiveId });
-      const inFlightCards = [...workers.keys()].map((id) => plan.cards.find((c) => c.id === id)).filter(Boolean);
+      // Lo que corre ocupa el scope de todo su tramo, no solo el de la tarjeta que lo encabeza.
+      const inFlightCards = [...workers.values()].map((w) => ({ id: w.cardId, scope: w.scope || [] }));
       const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards, holds, allowUnscoped, failedCards });
 
       let launched = 0;
