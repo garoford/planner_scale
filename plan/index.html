@@ -4881,14 +4881,7 @@ function renderQueue(cur) {
   </section>`;
   const bar = $("#comp-edit");
   bar.hidden = !chatEdit;
-  if (chatEdit) {
-    const i = chatEdit.kind === "msg" ? cur.messages.findIndex((m) => m.id === chatEdit.id) : -1;
-    const later = i < 0 ? 0 : cur.messages.slice(i + 1).filter((m) => m.role === "user" && !m.from).length;
-    const touched = i >= 0 && cur.messages.slice(i).some((m) => m.tools?.length);
-    const text = i < 0 ? "Editando un mensaje de la cola."
-      : (later ? `Al reenviar se ${later === 1 ? "borra también el mensaje siguiente" : `borran también los ${later} mensajes siguientes`}.` : "Al reenviar se reemplaza la respuesta.") + (touched ? " Los archivos que ya cambió no se deshacen." : "");
-    bar.innerHTML = `<span>${text}</span><button class="btn sm ghost" type="button" data-cancel-edit>Cancelar</button>`;
-  }
+  if (chatEdit) bar.innerHTML = '<span>Editando</span><button class="btn sm ghost" type="button" data-cancel-edit>Cancelar</button>';
 }
 function startEdit(kind, id) {
   const cur = activeAgent();
