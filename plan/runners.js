@@ -65,21 +65,85 @@ function uniq(arr) {
 
 /* ---------- Detectores brutos por CLI (sin inventar tiers) ---------- */
 
+// Lista de modelos de Claude Code: la da él mismo al abrir una sesión (la misma del selector /model), sin
+// llamar al modelo ni gastar cuota. Dice a qué versión apunta hoy cada alias (opus → Opus 5.6).
+function askClaudeModels(bin = "claude", timeoutMs = 10000) {
+  return new Promise((resolve) => {
+    let child, buf = "", done = false;
+    const finish = (list) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { child?.kill(); } catch {}
+      resolve(Array.isArray(list) ? list : []);
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    try {
+      child = require("child_process").spawn(bin, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
+        "--no-session-persistence", "--strict-mcp-config", "--settings", '{"disableAllHooks":true}'], { stdio: ["pipe", "pipe", "ignore"], env: process.env });
+    } catch { return finish(); }
+    child.on("error", () => finish());
+    child.on("close", () => finish());
+    child.stdin.on("error", () => {});
+    child.stdout.on("data", (d) => {
+      buf += d;
+      for (let i; (i = buf.indexOf("\n")) >= 0; buf = buf.slice(i + 1)) {
+        let j;
+        try { j = JSON.parse(buf.slice(0, i)); } catch { continue; }
+        if (j.type === "control_response") return finish(j.response?.response?.models);
+      }
+    });
+    child.stdin.write(JSON.stringify({ type: "control_request", request_id: "modelos", request: { subtype: "initialize" } }) + "\n");
+  });
+}
+
+// Alias (siguen a la versión más nueva) y, de cada familia, también la versión anterior con su nombre completo.
+const CLAUDE_ALIASES = ["opus", "sonnet", "haiku"];
+const CLAUDE_VERSIONS = 2;
+function pickClaudeModels(list, preferred = "") {
+  const models = [], meta = {}, perFamily = new Map(), seen = new Set();
+  for (const x of list || []) {
+    const value = String(x?.value || "").trim();
+    const id = String(x?.resolvedModel || value).replace(/\[.*\]$/, "");
+    const fam = id.match(/^claude-([a-z]+)-\d/)?.[1];
+    if (!value || value === "default" || !fam || seen.has(id)) continue;
+    const n = perFamily.get(fam) || 0;
+    if (n >= CLAUDE_VERSIONS) continue;
+    perFamily.set(fam, n + 1);
+    seen.add(id);
+    models.push(value);
+    meta[value] = { label: String(x.displayName || id), id };
+  }
+  const listed = models.length > 0;
+  // Los alias valen siempre para --model, aunque esta vez no se sepa su versión.
+  for (const a of CLAUDE_ALIASES) if (!models.includes(a)) models.push(a);
+  // El modelo por defecto del usuario va primero; si es el nombre completo de un alias, basta el alias.
+  const pref = models.find((m) => m === preferred || meta[m]?.id === preferred) || preferred;
+  return { models: uniq([pref, ...models]), meta, listed };
+}
+
+async function claudeModels(bin = "claude") {
+  const cfg = readJsonSafe(path.join(HOME, ".claude", "settings.json"));
+  return pickClaudeModels(await askClaudeModels(bin), typeof cfg?.model === "string" ? cfg.model.trim() : "");
+}
+
+// Nombre con versión de un modelo cuyo identificador no la dice (claude:opus → «Opus 5.6»); vacío si no hace falta.
+function versionLabel(d, spec) {
+  const { cli, model } = parseSpec(spec);
+  const m = (d.clis || []).find((c) => c.id === cli)?.modelMeta?.[model];
+  return m?.id && m.id !== model ? m.label : "";
+}
+
 async function probeClaude() {
   const binPath = whichSync("claude");
   if (!binPath) return null;
-  const ver = await execAsync("claude", ["--version"], 3000);
+  const [ver, found] = await Promise.all([execAsync("claude", ["--version"], 3000), claudeModels()]);
   const auth = Boolean(
     process.env.ANTHROPIC_API_KEY ||
     exists(HOME, ".claude", ".credentials.json") ||
     exists(HOME, ".claude.json") ||
     exists(HOME, ".claude", "settings.json")
   );
-  const models = [];
-  const cfg = readJsonSafe(path.join(HOME, ".claude", "settings.json"));
-  if (cfg && typeof cfg.model === "string" && cfg.model.trim()) models.push(cfg.model.trim());
-  // Claude Code no tiene subcomando `models`; expone alias oficiales para --model
-  models.push("opus", "sonnet", "haiku");
   return {
     id: "claude",
     name: "Claude Code",
@@ -87,8 +151,9 @@ async function probeClaude() {
     path: binPath,
     version: firstLine(ver.out),
     auth,
-    models: uniq(models),
-    modelSource: "config+aliases",
+    models: found.models,
+    ...(found.listed ? { modelMeta: found.meta } : {}),
+    modelSource: found.listed ? "cli" : "aliases",
   };
 }
 
@@ -480,7 +545,8 @@ async function scan() {
     const old = (prev.clis || []).find((x) => x.id === c.id);
     if (!old) continue;
     const oldReal = (old.models || []).some((m) => m !== "default");
-    const newReal = (c.models || []).some((m) => m !== "default");
+    // Claude sin lista devuelve solo sus alias: vale más la lista anterior, que sabe las versiones.
+    const newReal = c.modelSource !== "aliases" || !old.modelMeta ? (c.models || []).some((m) => m !== "default") : false;
     if (!newReal && oldReal) {
       c.models = old.models;
       if (old.modelMeta && !c.modelMeta) c.modelMeta = old.modelMeta;
@@ -506,6 +572,7 @@ async function scan() {
     tiers: prev.tiers,
     groupTiers: prev.groupTiers || {},
     rankings: prev.rankings || {},
+    ...(prev.lastScores ? { lastScores: prev.lastScores } : {}),
     state: prev.state,
   };
   logDebug({ src: "scan", op: "scan_total", ok: true, ms: next.scanMs, meta: { clis: found.length, models: found.reduce((n, c) => n + c.models.length, 0) } });
@@ -709,7 +776,12 @@ async function refreshQuotas({ force = false, maxAgeMs = null, only = null } = {
   });
   const results = await Promise.all(due.map(async (c) => {
     const s = Date.now();
-    const r = await fetchCliQuota(c).catch(() => ({ ok: false, quota: [] }));
+    // De paso, la lista de modelos de Claude: el CLI se actualiza solo y sus alias cambian de versión.
+    const [r, cm] = await Promise.all([
+      fetchCliQuota(c).catch(() => ({ ok: false, quota: [] })),
+      c.id === "claude" ? claudeModels(c.bin || "claude").catch(() => null) : null,
+    ]);
+    if (r && cm?.listed) r.claude = cm;
     if (r) logDebug({ src: "quota", op: `check_${c.id}`, ok: r.ok, ms: Date.now() - s, meta: { windows: r.quota.length } });
     return [c.id, r];
   }));
@@ -719,6 +791,7 @@ async function refreshQuotas({ force = false, maxAgeMs = null, only = null } = {
   for (const [id, r] of results) {
     const c = fresh.clis.find((x) => x.id === id);
     if (!c || !r) continue;
+    if (r.claude) { c.models = r.claude.models; c.modelMeta = r.claude.meta; c.modelSource = "cli"; }
     if (r.quota.length) c.quota = [...r.quota, ...learnedWindows(c, r.quota)];
     if (r.ok) delete c.quotaFails; else c.quotaFails = (c.quotaFails || 0) + 1;
     c.quotaAt = now;
@@ -805,7 +878,7 @@ function unclassifiedReport(d, { hiveId = "" } = {}) {
     let cliCount = 0;
     for (const m of c.models || []) {
       const spec = `${c.id}:${m}`;
-      if (assigned.has(spec)) cliCount++;
+      if (assigned.has(spec) || assigned.has(`${c.id}:${baseModel(c.id, m)}`)) cliCount++;
       else missingModels.push(spec);
     }
     if (cliCount === 0 && (c.models || []).length > 0) missingClis.push(c.id);
@@ -942,6 +1015,25 @@ function pickVariantForEffort(variants, effort) {
   return null;
 }
 
+// El ranking retira las versiones anteriores al salir una nueva, pero algunos CLIs aún las ofrecen (o las
+// ofrecen como única opción). Para no perderlas, se guarda el último puntaje conocido de los modelos instalados.
+function addLastScores(d, bySlug) {
+  const last = d.lastScores ||= {};
+  for (const r of Object.values(d.rankings || {})) {
+    if (!r?.slug || typeof r.score !== "number") continue;
+    const suffix = String(r.matched || "").match(/\(([^()]*)\)\s*$/)?.[1] || "";
+    const list = last[r.slug] ||= [];
+    if (!list.some((v) => v.suffix === suffix)) list.push({ slug: r.slug, name: r.matched, suffix, score: r.score });
+  }
+  for (const [slug, list] of Object.entries(last)) {
+    if (!bySlug.has(slug)) bySlug.set(slug, list.map((v) => ({ ...v, old: true })).sort((a, b) => b.score - a.score));
+  }
+}
+function keepLastScores(d, bySlug) {
+  const used = new Set(Object.values(d.rankings).map((r) => r.slug));
+  d.lastScores = Object.fromEntries([...used].map((slug) => [slug, (bySlug.get(slug) || []).map(({ old, ...v }) => v)]));
+}
+
 function matchModelToLeaderboard(cliId, model, bySlug) {
   const clean = String(model || "").replace(/^[^/]+\//, "").trim();
   if (!clean || clean === "default") return null;
@@ -950,13 +1042,13 @@ function matchModelToLeaderboard(cliId, model, bySlug) {
   const effort = effMatch ? effMatch[1].toLowerCase() : "";
   const base = effort ? clean.slice(0, -effMatch[0].length) : clean;
 
-  // Alias oficiales de Claude Code (opus / sonnet / haiku) → versión líder de esa familia en el ranking
+  // Alias de Claude Code sin versión conocida → la versión líder de esa familia en el ranking
   if (cliId === "claude" && /^(opus|sonnet|haiku)$/i.test(base)) {
     const prefix = `claude-${base.toLowerCase()}-`;
     let bestVariants = null;
     let bestTop = -1;
     for (const [slug, variants] of bySlug.entries()) {
-      if (slug.startsWith(prefix) && variants[0].score > bestTop) {
+      if (slug.startsWith(prefix) && !variants[0].old && variants[0].score > bestTop) {
         bestTop = variants[0].score;
         bestVariants = variants;
       }
@@ -983,6 +1075,7 @@ function matchModelToLeaderboard(cliId, model, bySlug) {
       matched: hit.name,
       slug: hit.slug,
       native: isNativeCliForModel(cliId, clean),
+      ...(hit.old ? { old: true } : {}),
     };
   }
   return null;
@@ -1035,6 +1128,7 @@ async function rankFromLeaderboard({ altoPct = null, medioPct = null, timeoutMs 
 
   const { models, leader } = await fetchLeaderboard({ timeoutMs });
   const bySlug = buildSlugIndex(models);
+  addLastScores(d, bySlug);
   const leaderScore = leader.intelligenceIndex;
   // Porcentajes del líder solo si se piden; si no, cortes naturales del pool (se calculan al final).
   const fixedPct = altoPct != null || medioPct != null;
@@ -1052,7 +1146,8 @@ async function rankFromLeaderboard({ altoPct = null, medioPct = null, timeoutMs 
     // Las variantes de razonamiento de un mismo modelo cuentan como uno solo, con el puntaje de su mejor variante.
     const best = new Map(); // modelo base -> { match, variants }
     for (const model of cli.models || []) {
-      const match = matchModelToLeaderboard(cli.id, model, bySlug);
+      // Un alias se puntúa por la versión a la que apunta, no por la mejor de su familia.
+      const match = matchModelToLeaderboard(cli.id, cli.modelMeta?.[model]?.id || model, bySlug);
       if (!match) {
         unmatched.push(`${cli.id}:${model}`);
         continue;
@@ -1072,6 +1167,7 @@ async function rankFromLeaderboard({ altoPct = null, medioPct = null, timeoutMs 
         matched: match.matched,
         slug: match.slug,
         native: match.native,
+        ...(match.old ? { old: true } : {}),
         ...(variants.length > 1 || variants[0] !== base ? { variants } : {}),
       };
       const q = quotaForSpec(d, spec);
@@ -1111,6 +1207,7 @@ async function rankFromLeaderboard({ altoPct = null, medioPct = null, timeoutMs 
     d.tiers = rankedTiers;
   }
   d.rankings = rankings;
+  keepLastScores(d, bySlug);
   d.rankedAt = new Date().toISOString();
   d.rankingSource = LEADERBOARD_URL;
   d.rankingLeader = { name: leader.name, score: Math.round(leaderScore * 10) / 10 };
@@ -1217,7 +1314,7 @@ function setAllTiers(tiersObj, { hiveId = "" } = {}) {
 
 /* ---------- Circuit breaker de cuotas y balanceo ---------- */
 
-const QUOTA_RE = /\b(429|rate[ _-]?limit\w*|too many requests|quota[ _-]?exceeded|usage[ _-]?limit\w*|credit balance|insufficient_quota|overloaded_error|capacity|limit reached|hit your (?:\S+\s+)?limit|resets? (?:in|at|\d{1,2}(?::\d{2})?\s*(?:am|pm)))\b/i;
+const QUOTA_RE = /\b(429|rate[ _-]?limit\w*|too many requests|quota[ _-]?exceeded|usage[ _-]?limit\w*|credit balance|requires? usage credits|insufficient_quota|overloaded_error|capacity|limit reached|hit your (?:\S+\s+)?limit|resets? (?:in|at|\d{1,2}(?::\d{2})?\s*(?:am|pm)))\b/i;
 
 function isQuotaError(output, code = 1) {
   if (code === 0) return false;
@@ -1258,6 +1355,8 @@ function parseCooldownMs(output, fallbackMin = 30) {
     const delta = target - Date.now();
     if (delta > 30_000 && delta < 24 * 3600 * 1000) return delta;
   }
+  // Modelo que el plan no incluye (se paga con créditos aparte): reintentar cada media hora no sirve.
+  if (/requires? usage credits/i.test(txt)) return 24 * 3600 * 1000;
   return Math.max(1, fallbackMin) * 60 * 1000;
 }
 
@@ -1449,7 +1548,8 @@ function poolSummary({ hiveId = "", perTier = 8 } = {}) {
         st?.runs ? `${st.runs} usos${st.lastDurationMs ? `, última ${Math.round(st.lastDurationMs / 60000)} min` : ""}` : "",
         r?.variants ? "razonamiento según la tarjeta" : "",
       ].filter(Boolean).join(", ");
-      return `${p.spec} (${bits})`;
+      const ver = versionLabel(d, p.spec);
+      return `${p.spec}${ver ? ` = ${ver}` : ""} (${bits})`;
     });
     if (rows.length) lines.push(`${t}: ${rows.join(" · ")}`);
   }
@@ -1572,7 +1672,7 @@ function formatSummary(d, { raw = false, hiveId = "" } = {}) {
       if (c.quota?.length) {
         lines.push(`  cuota: ${c.quota.map((q) => `${q.group} (${q.window}) ${q.remainingPct}%${q.payAsYouGo ? " +PAYG" : ""}`).join(" · ")}`);
       }
-      lines.push(`  modelos (${c.models.length}): ${c.models.join(", ")}`);
+      lines.push(`  modelos (${c.models.length}): ${c.models.map((m) => { const v = versionLabel(d, `${c.id}:${m}`); return v ? `${m} (${v})` : m; }).join(", ")}`);
     }
   }
 
@@ -1585,7 +1685,8 @@ function formatSummary(d, { raw = false, hiveId = "" } = {}) {
         const rk = d.rankings?.[spec];
         const scoreTag = rk ? ` [${rk.score}]` : "";
         const qTag = q ? ` · ${q.remainingPct}%` : "";
-        const prefix = `#${idx + 1} ${spec}${scoreTag}`;
+        const ver = versionLabel(d, spec);
+        const prefix = `#${idx + 1} ${spec}${ver ? ` (${ver})` : ""}${scoreTag}`;
         if (st && st.status === "cooldown" && st.cooldownUntil) {
           const until = st.cooldownUntil.slice(11, 16) + " UTC";
           return `${prefix} (cooldown hasta ${until})`;
@@ -1660,6 +1761,7 @@ module.exports = {
   fetchLeaderboard, rankFromLeaderboard, naturalCutoffs, isNativeCliForModel, matchModelToLeaderboard,
   readRunners, writeRunners, getTiersForGroup, isClassifiedForGroup, initGroupTiers, deleteGroupTiers,
   parseSpec, setTier, setAllTiers,
+  pickClaudeModels, versionLabel, buildSlugIndex, addLastScores, keepLastScores,
   isQuotaError, parseCooldownMs, markCooldown, markReady, markRunResult, pickRunner, poolSummary,
   baseModel, resolveModel,
   buildCommand, formatSummary,

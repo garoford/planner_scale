@@ -29,5 +29,5 @@ revisar con `web-design-guidelines` y `antislop-human`.
 - Página: `node plan/server.js` → http://localhost:5171
 - Plan: `node plan/cli.js validar`
 - Orquestación: `node --test pruebas/*.test.js` (CLI de mentira, sin gastar cuota; ~90 s). Córrelas antes de subir
-  cambios en `swarm.js`, `runners.js`, `store.js` o `cli.js`, y añade una prueba por cada fallo que arregles.
+  cambios en `swarm.js`, `runners.js`, `store.js` o `cli.js` (`modelos.test.js` cubre inventario y ranking), y añade una prueba por cada fallo que arregles.
 - Instalador desde este repo, sin GitHub: `PLANNER_SRC=$PWD sh install.sh` dentro de una carpeta vacía de prueba.
