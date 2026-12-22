@@ -10,6 +10,7 @@
 //   { type: "tool_call", id, name, input }
 //   { type: "tool_result", id, ok, output }
 //   { type: "error", message }
+//   { type: "mark", id }  (punto de la sesión de claude al que se puede volver)
 const { normEffort } = require("./store");
 
 const EFFORT_TO_EN = { bajo: "low", medio: "medium", alto: "high", max: "max" };
@@ -26,7 +27,7 @@ function compactVal(v, max = 320) {
 }
 
 // Construye los argumentos de cada CLI en modo streaming estructurado + resume de sesión.
-function buildChatCommand(cliObj, model, prompt, { effort = "", sessionId = "" } = {}) {
+function buildChatCommand(cliObj, model, prompt, { effort = "", sessionId = "", forkAt = "" } = {}) {
   const m = model && model !== "default" ? model : "";
   const bin = cliObj.bin || cliObj.id;
   const effNorm = normEffort(effort);
@@ -45,6 +46,8 @@ function buildChatCommand(cliObj, model, prompt, { effort = "", sessionId = "" }
           ...(m ? ["--model", m] : []),
           ...(effEn ? ["--effort", effEn] : []),
           ...(sid ? ["--resume", sid] : []),
+          // Mensaje editado: retoma la sesión justo antes de él, en una copia que no trae lo descartado.
+          ...(sid && forkAt ? ["--resume-session-at", forkAt, "--fork-session"] : []),
           "--permission-mode", "bypassPermissions",
         ],
         mode: "ndjson",
@@ -182,6 +185,7 @@ function createStreamTranslator(emit, cli = "") {
 
     // 2. Mensajes de asistente con bloques (Claude / Agy / Grok)
     if (t === "assistant" && Array.isArray(obj.message?.content)) {
+      if (cli === "claude" && obj.uuid && !obj.parent_tool_use_id) emit({ type: "mark", id: obj.uuid });
       let fullText = "";
       for (const blk of obj.message.content) {
         if (!blk) continue;

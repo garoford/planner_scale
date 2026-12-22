@@ -866,6 +866,17 @@ sl-menu-item.menu-danger::part(label) { color: var(--danger-ink); }
   background: color-mix(in oklch, var(--surface) 55%, var(--bg)); color: var(--ink);
   font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere;
 }
+.msg.user { position: relative; }
+.msg.user .user-edit {
+  position: absolute; top: 6px; right: 6px; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 7px;
+  background: var(--bg); color: var(--ink-2); display: grid; place-items: center; opacity: 0; transition: opacity .12s;
+}
+.msg.user .user-edit svg.i { width: 14px; height: 14px; }
+.msg.user .user-edit:hover { background: var(--hover); color: var(--ink); }
+.msg.user:hover .user-edit, .msg.user .user-edit:focus-visible { opacity: 1; }
+@media (hover: none) { .msg.user .user-edit { opacity: 1; top: 0; right: 0; background: none; } .msg.user .msg-bubble { padding-right: 52px; } }
+.msg.editing .msg-bubble { border-color: var(--accent); }
+.msg.editing ~ .msg, .msg.editing ~ .interp-handoff { opacity: .4; }
 .msg.asst .msg-bubble {
   padding: 0 2px; color: var(--ink); font-size: 13.5px; line-height: 1.58; overflow-wrap: anywhere;
 }
@@ -953,6 +964,19 @@ sl-menu-item.menu-danger::part(label) { color: var(--danger-ink); }
 }
 #chat-scan { min-height: 44px; }
 .dock-comp.file-over .comp-box { border-color: var(--accent); background: var(--accent-soft); }
+.comp-queue { border: 1px solid var(--line); border-radius: 12px; background: var(--side); font-size: 12.5px; overflow: hidden; }
+.queue-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; padding: 3px 6px 3px 12px; color: var(--ink-2); }
+.queue-head .btn.sm, .comp-edit .btn.sm { height: 28px; padding: 0 9px; font-size: 12.5px; flex: none; }
+.queue-list { list-style: none; margin: 0; padding: 0 0 4px; max-height: 168px; overflow-y: auto; }
+.queue-item { display: flex; align-items: center; gap: 2px; padding: 1px 6px 1px 12px; }
+.queue-item .q-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink); }
+.queue-item[aria-current="true"] { background: var(--accent-soft); }
+.q-act { flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 6px; background: none; color: var(--ink-3); display: grid; place-items: center; }
+.q-act:hover { background: var(--hover); color: var(--ink); }
+.q-act svg.i { width: 14px; height: 14px; stroke-width: 1.65; }
+.comp-edit { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 0 2px 0 12px; font-size: 12.5px; color: var(--ink-2); }
+.comp-edit[hidden] { display: none; }
+@media (hover: none) { .q-act, .msg.user .user-edit { width: 44px; height: 44px; } }
 .comp-files { display: flex; flex-wrap: wrap; gap: 5px; }
 .comp-files:empty { display: none; }
 .comp-chip {
@@ -1737,6 +1761,8 @@ sl-select sl-divider { --color: var(--line); margin: 4px 0; }
       <button class="btn primary" type="button" id="chat-scan" aria-live="polite">Escanear CLIs</button>
     </div>
     <div class="dock-comp" id="dock-comp" hidden>
+      <div id="comp-queue"></div>
+      <div class="comp-edit" id="comp-edit" role="status" hidden></div>
       <div class="comp-files" id="comp-files"></div>
       <div class="comp-box">
         <textarea class="comp-input" id="chat-input" rows="1" aria-label="Mensaje para el agente"></textarea>
@@ -1747,7 +1773,7 @@ sl-select sl-divider { --color: var(--line); margin: 4px 0; }
           <sl-tooltip content="Dictar con micrófono" placement="top" hoist><sl-icon-button id="chat-mic" library="app" name="mic" label="Dictar con micrófono"></sl-icon-button></sl-tooltip>
           <span class="mic-st" id="mic-st" role="status" hidden>Escuchando…</span>
           <sl-tooltip content="Detener respuesta" placement="top" hoist><sl-button id="chat-stop" variant="danger" size="small" circle hidden><sl-icon library="app" name="stop" label="Detener respuesta"></sl-icon></sl-button></sl-tooltip>
-          <sl-tooltip content="Enviar (Enter)" placement="top" hoist><sl-button id="chat-send" variant="primary" size="small" circle><sl-icon library="app" name="send" label="Enviar"></sl-icon></sl-button></sl-tooltip>
+          <sl-tooltip id="chat-send-tt" content="Enviar (Enter)" placement="top" hoist><sl-button id="chat-send" variant="primary" size="small" circle><sl-icon library="app" name="send" label="Enviar"></sl-icon></sl-button></sl-tooltip>
         </div>
       </div>
     </div>
@@ -3371,6 +3397,7 @@ const MI = {
   open: '<svg class="i" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><path d="M14 4v16"/></svg>',
   copy: '<svg class="i" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>',
   dup: '<svg class="i" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M14 11v6M11 14h6M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></svg>',
+  sendUp: '<svg class="i" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 19V5M6 11l6-6 6 6"/></svg>',
   edit: '<svg class="i" viewBox="0 0 24 24"><path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4Z"/></svg>',
   trash: '<svg class="i" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3"/></svg>',
   plus: '<svg class="i" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>',
@@ -4212,6 +4239,7 @@ let dockTab = "consult", chatWidth = 364, chatClosed = false, selConsultId = "",
 const collapsedHives = new Set();
 const chatDrafts = new Map();
 let draftOwner = "", teamId = "";
+let chatEdit = null, queueKey = ""; // mensaje que se edita en la caja: { kind: "msg" | "queue", id, agent, prev }
 function showGroup(group) {
   dockTab = group === "team" ? "orquest" : "consult";
   if (dockTab === "orquest" && !activeAgent()) teamId = CH.hives?.[0]?.brainId || "";
@@ -4550,6 +4578,7 @@ function messageHTML(m) {
   if (m.role === "user") {
     return `<div class="msg user" data-mid="${esc(m.id)}">
       <div class="msg-bubble">${m.text ? `<div class="msg-body">${renderMd(m.text)}</div>` : ""}${files}</div>
+      <button class="user-edit" type="button" data-edit-msg="${esc(m.id)}" title="Editar y reenviar" aria-label="Editar y reenviar">${MI.edit}</button>
     </div>`;
   }
 
@@ -4568,6 +4597,7 @@ function messageHTML(m) {
   const actions = `<div class="msg-actions">
     ${created ? `<button class="link-btn" type="button" data-pick-agent="${esc(created.id)}">Abrir ${esc(created.name)}</button>` : ""}
     ${m.text ? `<button class="act" type="button" data-copy-msg="${esc(m.id)}" title="Copiar" aria-label="Copiar mensaje">${I.copy}</button>` : ""}
+    ${m.stopped || m.error ? `<button class="link-btn" type="button" data-edit-before="${esc(m.id)}">Editar y reenviar</button>` : ""}
     <span class="when">${relTime(m.ts)}</span>
   </div>`;
   return `<div class="msg asst" data-mid="${esc(m.id)}">
@@ -4648,6 +4678,7 @@ function renderDockNow() {
   const draftKey = cur ? cur.id + "/" + cur.createdAt : dockTab + "/new";
   if (draftKey !== draftOwner) {
     const input = $("#chat-input");
+    if (chatEdit) { input.value = chatEdit.prev.text; pendingFiles = chatEdit.prev.files; chatEdit = null; }
     if (draftOwner && (input.value || pendingFiles.length)) chatDrafts.set(draftOwner, { text: input.value, files: pendingFiles });
     const draft = chatDrafts.get(draftKey);
     input.value = draft?.text || "";
@@ -4769,6 +4800,7 @@ function renderDockNow() {
     $("#chat-stop").hidden = true;
     $("#chat-send").hidden = false;
     renderPendingFiles();
+    renderQueue(null);
     closeChatStream();
     return;
   }
@@ -4798,16 +4830,105 @@ function renderDockNow() {
   if (openDetails.size) {
     for (const el of msgs.querySelectorAll("details")) if (openDetails.has(detailKey(el))) el.open = true;
   }
+  renderQueue(cur);
+  if (chatEdit?.kind === "msg") msgs.querySelector(`[data-mid="${CSS.escape(chatEdit.id)}"]`)?.classList.add("editing");
   if (wasAtBottom) msgs.scrollTop = msgs.scrollHeight;
 
   const isRun = cur.status === "running";
   $("#chat-stop").hidden = !isRun;
-  $("#chat-send").hidden = isRun;
   renderPendingFiles();
   syncChatStream();
 }
 
+// Mientras responde, el botón de enviar aparece al escribir: lo que mandes entra en la cola
+function syncSend() {
+  const running = activeAgent()?.status === "running";
+  $("#chat-send").hidden = running && !chatEdit && !$("#chat-input").value.trim() && !pendingFiles.length;
+  const label = chatEdit?.kind === "queue" ? "Guardar (Enter)" : chatEdit ? "Reenviar (Enter)" : running ? "Poner en cola (Enter)" : "Enviar (Enter)";
+  $("#chat-send-tt").content = label;
+  $("#chat-send sl-icon").label = label.replace(" (Enter)", "");
+}
+
+/* Cola de mensajes y edición de los ya enviados: se editan en la misma caja de escribir */
+const HOLD_TEXT = {
+  question: "En pausa: la respuesta termina en una pregunta",
+  stopped: "En pausa: detuviste la respuesta",
+  error: "En pausa: hubo un error",
+};
+function renderQueue(cur) {
+  const list = cur?.queue || [], running = cur?.status === "running";
+  if (chatEdit) {
+    const alive = chatEdit.kind === "queue" ? list.some((q) => q.id === chatEdit.id) : cur?.messages.some((m) => m.id === chatEdit.id);
+    if (!alive) {
+      // Salió de la cola (o se borró) mientras se editaba: el texto se queda en la caja, no se pierde.
+      const inp = $("#chat-input");
+      inp.value = [inp.value, chatEdit.prev.text].filter((t) => t.trim()).join("\n\n");
+      pendingFiles = [...pendingFiles, ...chatEdit.prev.files];
+      if (chatEdit.kind === "queue") toast("Ese mensaje ya se envió. Tu edición sigue en la caja.");
+      chatEdit = null; fit(inp);
+    }
+  }
+  const key = JSON.stringify([cur?.id, list, running, cur?.queueHold, chatEdit?.kind, chatEdit?.id]);
+  if (key === queueKey) return;
+  queueKey = key;
+  const act = (name, q, label, icon) => `<button class="q-act" type="button" data-q-act="${name}" data-q="${esc(q.id)}" title="${label}" aria-label="${label}: ${esc((q.text || "").slice(0, 60))}">${icon}</button>`;
+  $("#comp-queue").innerHTML = !list.length ? "" : `<section class="comp-queue" aria-label="Mensajes en cola">
+    <div class="queue-head"><span role="status">${running ? `En cola (${list.length})` : HOLD_TEXT[cur.queueHold] || "Cola en pausa"}</span>
+      ${running ? "" : '<button class="btn sm" type="button" data-q-act="send" data-q="">Continuar cola</button>'}</div>
+    <ol class="queue-list">${list.map((q) => `<li class="queue-item" aria-current="${chatEdit?.id === q.id}">
+      <span class="q-text" title="${esc(q.text)}">${esc(q.text || q.files?.map((f) => f.name).join(", "))}${q.text && q.files?.length ? ` · ${q.files.length === 1 ? "1 adjunto" : q.files.length + " adjuntos"}` : ""}</span>
+      ${act("send", q, running ? "Detener la respuesta y enviar este ahora" : "Enviar ahora", MI.sendUp)}${act("edit", q, "Editar", MI.edit)}${act("remove", q, "Quitar de la cola", I.x)}</li>`).join("")}</ol>
+  </section>`;
+  const bar = $("#comp-edit");
+  bar.hidden = !chatEdit;
+  if (chatEdit) {
+    const i = chatEdit.kind === "msg" ? cur.messages.findIndex((m) => m.id === chatEdit.id) : -1;
+    const later = i < 0 ? 0 : cur.messages.slice(i + 1).filter((m) => m.role === "user" && !m.from).length;
+    const touched = i >= 0 && cur.messages.slice(i).some((m) => m.tools?.length);
+    const text = i < 0 ? "Editando un mensaje de la cola."
+      : (later ? `Al reenviar se ${later === 1 ? "borra también el mensaje siguiente" : `borran también los ${later} mensajes siguientes`}.` : "Al reenviar se reemplaza la respuesta.") + (touched ? " Los archivos que ya cambió no se deshacen." : "");
+    bar.innerHTML = `<span>${text}</span><button class="btn sm ghost" type="button" data-cancel-edit>Cancelar</button>`;
+  }
+}
+function startEdit(kind, id) {
+  const cur = activeAgent();
+  const src = (kind === "queue" ? cur?.queue : cur?.messages)?.find((m) => m.id === id);
+  if (!src) return;
+  if (micActive) stopMic();
+  if (chatEdit) endEdit();
+  const inp = $("#chat-input");
+  chatEdit = { kind, id, agent: cur.id, prev: { text: inp.value, files: pendingFiles } };
+  inp.value = src.text || ""; pendingFiles = [...(src.files || [])];
+  renderDock(); fit(inp); inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length);
+}
+function endEdit() {
+  const inp = $("#chat-input");
+  inp.value = chatEdit.prev.text; pendingFiles = chatEdit.prev.files; chatEdit = null;
+  fit(inp); renderDock();
+}
+async function chatPost(id, act, body) {
+  const r = await fetch(`/api/chats/${encodeURIComponent(id)}/${act}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error(await r.text());
+  CH = (await r.json()).chats;
+}
+async function submitEdit() {
+  const text = $("#chat-input").value.trim(), files = [...pendingFiles], e = chatEdit;
+  if (!text && !files.length) return;
+  if (micActive) stopMic();
+  try {
+    await (e.kind === "queue" ? chatPost(e.agent, "queue", { action: "edit", itemId: e.id, text, files }) : chatPost(e.agent, "resend", { messageId: e.id, text, files }));
+    if (chatEdit === e) endEdit(); else renderDock();
+  } catch (err) { toast(err.message || "No se pudo guardar el cambio"); loadSwarm(false); }
+}
+async function queueAct(action, itemId) {
+  const cur = activeAgent(); if (!cur) return;
+  try { await chatPost(cur.id, "queue", { action, itemId }); renderDock(); }
+  catch (err) { toast(err.message); loadSwarm(false); }
+  if (document.activeElement === document.body) $("#chat-input").focus();
+}
+
 function renderPendingFiles() {
+  syncSend();
   $("#comp-files").innerHTML = pendingFiles.map((f, i) => `<span class="comp-chip">
     ${f.isImage ? `<button type="button" class="chat-img" data-chat-img="${esc(f.file)}" title="${esc(f.name)}" aria-label="Ver ${esc(f.name)}"><img src="${chatFileUrl(f)}" alt=""></button>` : ""}
     <span>${esc(f.name)}</span>
@@ -4902,6 +5023,7 @@ async function autoName(agent, text) {
   } catch {}
 }
 async function sendChatMessage() {
+  if (chatEdit) return submitEdit();
   const clis = SW?.runners?.clis || [];
   if (!clis.length) return;
   const inp = $("#chat-input"), text = inp.value.trim();
@@ -4982,7 +5104,7 @@ function toggleMic() {
     for (let i = 0; i < ev.results.length; i++) spoken += ev.results[i][0].transcript;
     const inp = $("#chat-input");
     inp.value = micBase + spoken;
-    fit(inp);
+    fit(inp); syncSend();
   };
   rec.onerror = (ev) => {
     if (micRec !== rec) return;
@@ -5056,6 +5178,18 @@ $("#dock").addEventListener("click", async (e) => {
   if (cpInterp && interp) { copyRef(interpRuns(interp.text)[+cpInterp.dataset.copyInterp]?.out || ""); return; }
   const chatImg = e.target.closest("[data-chat-img]");
   if (chatImg) { openChatImage(chatImg); return; }
+  const editMsg = e.target.closest("[data-edit-msg]");
+  if (editMsg) return startEdit("msg", editMsg.dataset.editMsg);
+  const editBefore = e.target.closest("[data-edit-before]");
+  if (editBefore) {
+    const ms = activeAgent()?.messages || [], at = ms.findIndex((m) => m.id === editBefore.dataset.editBefore);
+    const mine = ms.slice(0, at).findLast((m) => m.role === "user");
+    if (mine && !mine.from) startEdit("msg", mine.id);
+    return;
+  }
+  if (e.target.closest("[data-cancel-edit]")) { endEdit(); $("#chat-input").focus(); return; }
+  const qAct = e.target.closest("[data-q-act]");
+  if (qAct) return qAct.dataset.qAct === "edit" ? startEdit("queue", qAct.dataset.q) : queueAct(qAct.dataset.qAct, qAct.dataset.q);
   const rmFile = e.target.closest("[data-rm-cfile]");
   if (rmFile) { pendingFiles.splice(+rmFile.dataset.rmCfile, 1); renderPendingFiles(); return; }
   const cpCode = e.target.closest("[data-copy-code]");
@@ -5179,10 +5313,11 @@ $("#chat-stop").onclick = async () => {
   await fetch(`/api/chats/${encodeURIComponent(cur.id)}/stop`, { method: "POST" });
   toast("Deteniendo agente…");
 };
-$("#chat-input").addEventListener("input", (e) => fit(e.target));
+$("#chat-input").addEventListener("input", (e) => { fit(e.target); syncSend(); });
 $("#chat-input").addEventListener("focus", () => { if (document.body.classList.contains("dock-min")) { dockMin = false; applyDockMin(); } });
 $("#chat-input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); sendChatMessage(); }
+  if (e.key === "Escape" && chatEdit) { e.preventDefault(); e.stopPropagation(); endEdit(); }
 });
 $("#dock-comp").addEventListener("dragover", (e) => { if (!hasFiles(e)) return; e.preventDefault(); $("#dock-comp").classList.add("file-over"); });
 $("#dock-comp").addEventListener("dragleave", (e) => { if (!$("#dock-comp").contains(e.relatedTarget)) $("#dock-comp").classList.remove("file-over"); });

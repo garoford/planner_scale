@@ -481,14 +481,26 @@ http
       return;
     }
 
-    const chatActM = url.match(/^\/api\/chats\/([\w-]+)\/(send|stop|orchestrate|demote)$/);
+    const chatActM = url.match(/^\/api\/chats\/([\w-]+)\/(send|stop|resend|queue|orchestrate|demote)$/);
     if (chatActM && req.method === "POST") {
       const [, agentId, act] = chatActM;
       try {
         if (act === "send") {
           const data = JSON.parse((await readBody(req, 5e5)) || "{}");
-          const out = chat.sendMessage(agentId, { text: data.text, files: data.files });
+          const out = chat.postMessage(agentId, { text: data.text, files: data.files });
           return send(res, 202, JSON.stringify({ ...out, chats: chatsPayload() }), "application/json");
+        }
+        if (act === "resend") {
+          chat.resendMessage(agentId, JSON.parse((await readBody(req, 5e5)) || "{}"));
+          return send(res, 202, JSON.stringify({ chats: chatsPayload() }), "application/json");
+        }
+        if (act === "queue") {
+          const { action, itemId, text, files } = JSON.parse((await readBody(req, 5e5)) || "{}");
+          if (action === "edit") chat.editQueued(agentId, itemId, { text, files });
+          else if (action === "remove") chat.removeQueued(agentId, itemId);
+          else if (action === "send") chat.sendQueuedNow(agentId, itemId);
+          else throw new Error("Acción de cola desconocida.");
+          return send(res, 200, JSON.stringify({ chats: chatsPayload() }), "application/json");
         }
         if (act === "stop") {
           chat.stopTurn(agentId);

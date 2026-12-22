@@ -36,7 +36,7 @@ const SESSION_HOST = `${os.hostname()}:${os.homedir()}`;
 // Fallos del propio CLI, no del modelo ni de la cuota: su servicio local no respondió, la sesión se cayó
 // o la API se cortó. Reintentar el mismo CLI suele repetir el fallo, así que el compositor pasa a otro.
 const CLI_CRASH = /couldn'?t create session|session stopped unexpectedly|background service timed out|ECONNRESET|socket hang up|overloaded_error|\bis overloaded\b/i;
-const RESUME_MISSING = /no (?:conversation|session|thread|rollout)s? found|(?:session|conversation|thread)[^\n]{0,60}not found|could not find (?:the )?(?:session|conversation|thread)|unknown session/i;
+const RESUME_MISSING = /no message found with|no (?:conversation|session|thread|rollout)s? found|(?:session|conversation|thread)[^\n]{0,60}not found|could not find (?:the )?(?:session|conversation|thread)|unknown session/i;
 // Historial que se le pasa a un CLI que empieza sin sesión (cambio de modelo, otra PC, relevo).
 const HISTORY_BUDGET = 24000;
 const HISTORY_PER_MSG = 2500;
@@ -90,7 +90,10 @@ function readChats() {
     d.agents = Array.isArray(d.agents) ? d.agents : [];
     // Si el servidor reinició, ningún agente quedó corriendo en memoria
     for (const a of d.agents) {
-      if (a.status === "running" && !activeRuns.has(a.id)) a.status = "idle";
+      if (a.status === "running" && !activeRuns.has(a.id)) {
+        a.status = "idle";
+        if (a.queue?.length) a.queueHold ||= "restart";
+      }
       // Las conversaciones de coordinación anteriores conservan su historial como grupos de orquestación.
       if (["orchestrator", "head"].includes(a.role)) a.role = "brain";
       a.role ||= "consult";
@@ -257,6 +260,8 @@ function deleteAgent(id, { hiveId = "", item = "", cardId = "", createdAt = "" }
     if (activeRuns.has(id) || hiveRunning(a)) throw new Error("Detén la ejecución del grupo antes de borrar.");
     if (item === "brain") {
       a.messages = [];
+      delete a.queue;
+      delete a.queueHold;
       a.cliSessionId = "";
       a.status = "idle";
       a.updatedAt = new Date().toISOString();
@@ -297,7 +302,7 @@ function stopTurn(id) {
   return true;
 }
 
-function buildPromptForAgent(agent, userText, files, agents) {
+function buildPromptForAgent(agent, userText, files, agents, note = "") {
   const parts = [];
   // Sin sesión nativa (otro modelo, otra PC u otro perfil) pero con historial: se le pasa la
   // conversación, de la más reciente hacia atrás hasta llenar el presupuesto. Los turnos que fallaron
@@ -362,6 +367,7 @@ function buildPromptForAgent(agent, userText, files, agents) {
       '2. Crea el grupo con: node plan/cli.js orquestacion "Nombre" [cli:modelo] [--plan <id>] [--max <n>] [--test "<cmd>"] [--resumen "Propuesta detallada indicando cuántos intérpretes paralelos usarás, qué tarjetas y niveles ejecutará cada uno, y preguntando al usuario si confirma iniciar la ejecución"].',
       "3. NO lances `swarm` automáticamente desde General: al crear el grupo la interfaz pasará todo a Orquestación (a su Compositor) para que el usuario confirme el número de intérpretes paralelos y autorice el inicio.");
   }
+  if (note) parts.push(note);
   parts.push(userText || "Revisa los archivos adjuntos.");
 
   if (files.length) {
@@ -384,26 +390,52 @@ function buildPromptForAgent(agent, userText, files, agents) {
   return parts.join("\n");
 }
 
-function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = {}) {
-  const d = readChats();
+function findAgent(d, id) {
   const agent = d.agents.find((x) => x.id === id);
   if (!agent) throw new Error(`Agente "${id}" no existe`);
-  if (activeRuns.has(id)) throw new Error("Este agente ya está respondiendo. Espera o pulsa Detener.");
+  return agent;
+}
 
-  const cleanText = String(text || "").trim();
-  const cleanFiles = Array.isArray(files) ? files.filter((f) => f && f.file && f.name) : [];
-  if (!cleanText && !cleanFiles.length) throw new Error("Escribe un mensaje o adjunta un archivo.");
+function cleanMessage({ text = "", files = [] } = {}) {
+  const out = {
+    text: String(text || "").trim(),
+    files: Array.isArray(files) ? files.filter((f) => f && f.file && f.name) : [],
+  };
+  if (!out.text && !out.files.length) throw new Error("Escribe un mensaje o adjunta un archivo.");
+  return out;
+}
 
-  const rData = runners.readRunners();
-  const cliObj = (rData.clis || []).find((c) => c.id === agent.cli);
+function cliFor(agent) {
+  const cliObj = (runners.readRunners().clis || []).find((c) => c.id === agent.cli);
   if (!cliObj) throw new Error(`CLI "${agent.cli || "(sin elegir)"}" no encontrado. Ejecuta Escanear CLIs primero.`);
+  return cliObj;
+}
+
+// cut: id de un mensaje del usuario que se reemplaza; se descarta desde ahí en adelante.
+function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0, cut = "", note = "" } = {}) {
+  const d = readChats();
+  const agent = findAgent(d, id);
+  if (activeRuns.has(id)) throw new Error("Este agente ya está respondiendo. Espera o pulsa Detener.");
+  const { text: cleanText, files: cleanFiles } = cleanMessage({ text, files });
+  const cliObj = cliFor(agent);
+
+  let forkAt = "", forkSid = "";
+  if (cut) {
+    const at = editableIndex(agent, cut);
+    const dropped = agent.messages.splice(at);
+    // El CLI recuerda lo descartado: claude vuelve a su sesión justo antes; los demás empiezan otra con el historial.
+    agent.cliSessionId = "";
+    const mark = agent.messages.findLast((m) => m.role === "assistant")?.mark;
+    if (agent.cli === "claude" && mark?.host === SESSION_HOST) { forkAt = mark.at; forkSid = mark.sid; }
+    if (dropped.some((m) => m.tools?.length)) note = "(El usuario corrigió este mensaje y se descartó lo que vino después. Los archivos que cambiaste en esos turnos siguen cambiados: revisa su estado antes de seguir.)";
+  }
 
   // Una sesión creada en otra máquina o perfil no se puede retomar aquí: se empieza de cero con el historial.
   if (agent.cliSessionId && agent.cliSessionHost && agent.cliSessionHost !== SESSION_HOST) {
     agent.cliSessionId = "";
     delete agent.cliSessionHost;
   }
-  const usedSid = agent.cliSessionId || "";
+  const usedSid = forkSid || agent.cliSessionId || "";
 
   const now = new Date().toISOString();
   const userMsg = {
@@ -444,10 +476,11 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
   writeChats(d);
   notifyChange();
 
-  const prompt = buildPromptForAgent(agent, cleanText, cleanFiles, d.agents);
+  const prompt = buildPromptForAgent({ ...agent, cliSessionId: usedSid }, cleanText, cleanFiles, d.agents, note);
   const { bin, args } = buildChatCommand(cliObj, agent.model, prompt, {
     effort: agent.effort || "",
-    sessionId: agent.cliSessionId || "",
+    sessionId: usedSid,
+    forkAt,
   });
 
   // General: foto del estado git antes del turno, para registrar en el historial lo que cambie.
@@ -460,7 +493,7 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
     stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, PLANNER_HIVE: agent.role === "brain" ? agent.hiveId : "", PLANNER_AGENT: `${agent.cli}:${agent.model}` },
   });
-  const runRec = { child, aborted: false, forceFinish: null };
+  const runRec = { child, aborted: false, forceFinish: null, after: null };
   activeRuns.set(id, runRec);
   emitEvent(id, { type: "turn_start", messageId: asstMsg.id, userMsg, runner: `${agent.cli}:${agent.model}` });
 
@@ -470,6 +503,7 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
   let errText = "";
   let stderrTail = "";
   let capturedSid = agent.cliSessionId || "";
+  let lastMark = "";
   let saveTimer = null;
   let endTimer = null;
   let exitTimer = null;
@@ -520,6 +554,7 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       capturedSid = ev.id;
       return;
     }
+    if (ev.type === "mark") { lastMark = ev.id; return; }
     if (ev.type === "quota_rejected") {
       quotaFlag = true;
       if (ev.resetAt) quotaResetAt = ev.resetAt;
@@ -622,7 +657,7 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       }
       logDebug({ src: "chat", op: "resume_missing", ok: true, runner: `${agent.cli}:${agent.model}`, ms, meta: { agentId: id } });
       emitEvent(id, { type: "turn_done", messageId: asstMsg.id, ok: false, aborted: true, ms, error: "" });
-      try { sendMessage(id, { text: cleanText, files: cleanFiles, from, relayDepth }); } catch (err) {
+      try { sendMessage(id, { text: cleanText, files: cleanFiles, from, relayDepth, note }); } catch (err) {
         logDebug({ src: "chat", op: "resume_missing", ok: false, error: err.message, meta: { agentId: id } });
         notifyChange();
       }
@@ -644,9 +679,15 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       meta: { agentId: id, ...(agent.effort ? { effort: agent.effort } : {}), ...(isQuota ? { quota: true } : {}), tools: toolsAcc.length },
     });
 
+    // La cola solo sigue sola tras una respuesta completa que no espera nada del usuario.
+    const hold = aborted ? "stopped" : !ok ? "error" : endsAsking(textAcc) ? "question" : "";
     const cur = readChats();
     const a = cur.agents.find((x) => x.id === id);
     if (a) {
+      // Un aviso del planner no reanuda una cola que el usuario detuvo.
+      if (!a.queue?.length) delete a.queueHold;
+      else if (hold) a.queueHold = hold;
+      else if (from !== "planner" || relayDepth) delete a.queueHold;
       a.status = ok || aborted ? "idle" : "error";
       if (capturedSid) { a.cliSessionId = capturedSid; a.cliSessionHost = SESSION_HOST; }
       const m = a.messages.find((x) => x.id === asstMsg.id);
@@ -657,6 +698,8 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
         m.streaming = false;
         m.ms = ms;
         if (rawErr) m.error = rawErr;
+        if (aborted) m.stopped = true;
+        if (ok && lastMark && capturedSid) m.mark = { sid: capturedSid, at: lastMark, host: SESSION_HOST };
       }
       a.updatedAt = new Date().toISOString();
       writeChats(cur);
@@ -677,11 +720,14 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
       // Pausa corta para que la orquestación tampoco lo elija mientras su CLI sigue fallando.
       runners.markCooldown(`${agent.cli}:${agent.model}`, { minutes: 10, reason: "cli" });
     }
-    if ((isQuota || isCrash) && a?.role === "brain") {
+    if (runRec.after) {
+      setImmediate(runRec.after);
+    } else if ((isQuota || isCrash) && a?.role === "brain") {
       try { relayBrain(id, { spec: `${agent.cli}:${agent.model}`, partial: textAcc, relayDepth, reason: isQuota ? "quota" : "crash", error: rawErr }); } catch (err) {
         logDebug({ src: "chat", op: "brain_relay", ok: false, error: err.message, meta: { agentId: id } });
       }
     } else {
+      if (!a?.queueHold) setImmediate(quietly(() => drainQueue(id)));
       setTimeout(flushNotices, 400);
     }
   };
@@ -700,6 +746,116 @@ function sendMessage(id, { text = "", files = [], from = "", relayDepth = 0 } = 
   child.on("error", (err) => finish(1, err.message));
 
   return { agentId: id, userMsg, assistantMsgId: asstMsg.id };
+}
+
+/* ---------- Cola de mensajes y edición de los ya enviados ---------- */
+
+const MAX_QUEUE = 20;
+
+// ¿La respuesta termina preguntando algo? Mira el final (una pregunta seguida de sus opciones también cuenta).
+function endsAsking(text) {
+  const tail = String(text || "").replace(/```[\s\S]*?```/g, "").trim().split(/\n\s*\n/).slice(-2).join("\n");
+  return /\?(?=[\s"'»”)*_]|$)/.test(tail);
+}
+
+// Mensaje del usuario desde la página: sale ya, o espera en la cola si el agente está respondiendo.
+function postMessage(id, msg = {}) {
+  if (!activeRuns.has(id)) return sendMessage(id, { text: msg.text, files: msg.files });
+  const d = readChats();
+  const agent = findAgent(d, id);
+  const { text, files } = cleanMessage(msg);
+  agent.queue ||= [];
+  if (agent.queue.length >= MAX_QUEUE) throw new Error(`La cola ya tiene ${MAX_QUEUE} mensajes.`);
+  const item = { id: "q" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5), ts: new Date().toISOString(), text, ...(files.length ? { files } : {}) };
+  agent.queue.push(item);
+  writeChats(d);
+  notifyChange();
+  return { agentId: id, queued: item.id };
+}
+
+function queuedIndex(agent, itemId) {
+  const i = (agent.queue || []).findIndex((q) => q.id === itemId);
+  if (i < 0) throw new Error("Ese mensaje ya no está en la cola.");
+  return i;
+}
+
+function editQueued(id, itemId, msg) {
+  const d = readChats();
+  const agent = findAgent(d, id);
+  const i = queuedIndex(agent, itemId);
+  const { text, files } = cleanMessage(msg);
+  const { files: _, ...item } = agent.queue[i];
+  agent.queue[i] = { ...item, text, ...(files.length ? { files } : {}) };
+  writeChats(d);
+  notifyChange();
+}
+
+function removeQueued(id, itemId) {
+  const d = readChats();
+  const agent = findAgent(d, id);
+  agent.queue.splice(queuedIndex(agent, itemId), 1);
+  if (!agent.queue.length) { delete agent.queue; delete agent.queueHold; }
+  writeChats(d);
+  notifyChange();
+}
+
+// Envía el siguiente de la cola (o el indicado). Si no puede salir, vuelve a su sitio y la cola queda en pausa.
+function drainQueue(id, itemId = "") {
+  if (activeRuns.has(id)) return;
+  const d = readChats();
+  const agent = d.agents.find((x) => x.id === id);
+  if (!agent?.queue?.length) return;
+  const i = itemId ? agent.queue.findIndex((q) => q.id === itemId) : 0;
+  if (i < 0) return;
+  const [item] = agent.queue.splice(i, 1);
+  delete agent.queueHold;
+  if (!agent.queue.length) delete agent.queue;
+  writeChats(d);
+  try { sendMessage(id, { text: item.text, files: item.files }); } catch (err) {
+    const cur = readChats();
+    const a = cur.agents.find((x) => x.id === id);
+    if (a) {
+      a.queue = [...(a.queue || [])];
+      a.queue.splice(i, 0, item);
+      a.queueHold = "error";
+      writeChats(cur);
+      notifyChange();
+    }
+    logDebug({ src: "chat", op: "queue_send", ok: false, error: err.message, meta: { agentId: id } });
+    throw err;
+  }
+}
+const quietly = (fn) => () => { try { fn(); } catch {} };
+
+// Corta la respuesta en curso (si la hay) y luego hace lo pedido.
+function interruptThen(id, fn) {
+  const run = activeRuns.get(id);
+  if (!run) return fn();
+  run.after = quietly(fn);
+  stopTurn(id);
+}
+
+function sendQueuedNow(id, itemId = "") {
+  const agent = findAgent(readChats(), id);
+  if (itemId) queuedIndex(agent, itemId);
+  cliFor(agent);
+  interruptThen(id, () => drainQueue(id, itemId));
+}
+
+function editableIndex(agent, messageId) {
+  const i = agent.messages.findIndex((m) => m.id === messageId);
+  if (i < 0) throw new Error("Ese mensaje ya no está en la conversación.");
+  if (agent.messages[i].role !== "user" || agent.messages[i].from) throw new Error("Solo puedes editar tus mensajes.");
+  return i;
+}
+
+// Reemplaza un mensaje ya enviado: borra lo que vino después y lo envía de nuevo con el texto corregido.
+function resendMessage(id, { messageId = "", ...msg } = {}) {
+  const agent = findAgent(readChats(), id);
+  editableIndex(agent, messageId);
+  const { text, files } = cleanMessage(msg);
+  cliFor(agent);
+  interruptThen(id, () => sendMessage(id, { text, files, cut: messageId }));
 }
 
 /* ---------- Relevo del compositor por cuota ---------- */
@@ -851,6 +1007,6 @@ function saveChatFile(origName, buf) {
 module.exports = {
   CHATS_FILE, CHAT_FILES_DIR, CHAT_FILE_TYPES, MAX_CHAT_FILE,
   readChats, createAgent, updateAgent, deleteAgent,
-  sendMessage, stopTurn, saveChatFile, checkNotices,
+  sendMessage, postMessage, resendMessage, editQueued, removeQueued, sendQueuedNow, stopTurn, saveChatFile, checkNotices,
   subscribe, onChange,
 };
