@@ -456,6 +456,7 @@ function readRunners() {
     if (typeof d.minQuotaPct !== "number") d.minQuotaPct = DEFAULT_MIN_QUOTA_PCT;
     d.classified = Boolean(TIERS.some((t) => d.tiers[t].length > 0));
     expireCooldowns(d);
+    syncGrokOthers(d);
     return d;
   } catch {
     return defaultData();
@@ -555,6 +556,8 @@ async function scan() {
       logDebug({ src: "scan", op: `probe_${c.id}`, ok: false, error: "sin lista de modelos; se conserva la anterior", meta: { models: c.models.length } });
     }
     if (!c.quota && old.quota) { c.quota = old.quota; if (old.quotaAt) c.quotaAt = old.quotaAt; }
+    // Lo aprendido de un error de límite no lo trae ninguna consulta: hay que conservarlo.
+    else if (c.quota) c.quota = [...c.quota, ...learnedWindows(old, c.quota)];
   }
 
   const next = {
@@ -722,6 +725,30 @@ function learnedWindows(c, fresh = []) {
     !fresh.some((f) => f.group === q.group && f.window === q.window));
 }
 
+// Los modelos de terceros de grok comparten un solo límite mensual: si uno está sin cuota, lo están todos.
+// Se comprueba en cada lectura, por si el dato del grupo se perdió y solo quedó la pausa de un modelo.
+function syncGrokOthers(d) {
+  const c = (d.clis || []).find((x) => x.id === "grok");
+  if (!c) return;
+  const paused = Object.entries(d.state || {}).filter(([k, st]) => {
+    const p = parseSpec(k);
+    return p.cli === "grok" && p.model !== "default" && !isGrokNative(p.model) && st.status === "cooldown" && st.reason === "quota" && Date.parse(st.cooldownUntil) > Date.now();
+  }).map(([, st]) => st);
+  if (!paused.length) return;
+  const live = (q) => q.learned && q.group === GROK_OTHER_GROUP && (!q.resetAt || Date.parse(q.resetAt) > Date.now());
+  let win = (c.quota || []).find(live);
+  if (!win) {
+    const until = paused.map((st) => st.cooldownUntil).sort().at(-1);
+    // El error solo da el día; la hora exacta del reinicio es la del ciclo mensual, si es ese mismo.
+    const monthly = (c.quota || []).find((q) => q.group === GROK_NATIVE_GROUP)?.resetAt || "";
+    const same = monthly && Date.parse(monthly) > Date.now() && Math.abs(Date.parse(monthly) - Date.parse(until)) < 36 * 3600 * 1000;
+    win = { group: GROK_OTHER_GROUP, window: "mensual", remainingPct: 0, usedPct: 100, resetAt: same ? monthly : until, learned: true };
+    c.quota = [...(c.quota || []).filter((q) => !(q.learned && q.group === GROK_OTHER_GROUP)), win];
+  }
+  // Vuelven todos a la vez: ninguno se queda en pausa después del reinicio.
+  if (win.resetAt) for (const st of paused) if (Date.parse(st.cooldownUntil) > Date.parse(win.resetAt)) st.cooldownUntil = win.resetAt;
+}
+
 // Un modelo dio error de límite: si el CLI agrupa la cuota (grok: propios / terceros), marca agotado
 // todo su grupo hasta el reinicio, para no probar sus modelos uno por uno.
 function learnQuotaExhausted(d, spec, output, untilIso) {
@@ -732,7 +759,7 @@ function learnQuotaExhausted(d, spec, output, untilIso) {
   const group = isGrokNative(model) ? GROK_NATIVE_GROUP : GROK_OTHER_GROUP;
   const monthly = (c.quota || []).find((q) => q.group === GROK_NATIVE_GROUP)?.resetAt || "";
   // El ciclo es el mismo para los dos grupos: si se conoce la hora exacta del reinicio, manda esa.
-  const resetAt = monthly && (!untilIso || Math.abs(Date.parse(monthly) - Date.parse(untilIso)) < 36 * 3600 * 1000) ? monthly : untilIso || monthly;
+  const resetAt = monthly && (!untilIso || Math.abs(Date.parse(monthly) - Date.parse(untilIso)) < 36 * 3600 * 1000) ? monthly : untilIso || monthly || new Date(Date.now() + 24 * 3600 * 1000).toISOString();
   c.quota = (c.quota || []).filter((q) => !(q.group === group && q.learned));
   if (group === GROK_NATIVE_GROUP) {
     for (const q of c.quota) if (q.group === group) q.remainingPct = 0;
@@ -1761,7 +1788,7 @@ module.exports = {
   fetchLeaderboard, rankFromLeaderboard, naturalCutoffs, isNativeCliForModel, matchModelToLeaderboard,
   readRunners, writeRunners, getTiersForGroup, isClassifiedForGroup, initGroupTiers, deleteGroupTiers,
   parseSpec, setTier, setAllTiers,
-  pickClaudeModels, versionLabel, buildSlugIndex, addLastScores, keepLastScores,
+  pickClaudeModels, versionLabel, syncGrokOthers, buildSlugIndex, addLastScores, keepLastScores,
   isQuotaError, parseCooldownMs, markCooldown, markReady, markRunResult, pickRunner, poolSummary,
   baseModel, resolveModel,
   buildCommand, formatSummary,

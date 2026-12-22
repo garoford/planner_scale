@@ -57,3 +57,62 @@ test("un modelo que pide créditos aparte cuenta como sin cuota y descansa un d�
   assert.ok(r.isQuotaError(msg, 1));
   assert.equal(r.parseCooldownMs(msg), 24 * 3600 * 1000);
 });
+
+/* ---------- Cuota de los terceros de grok ---------- */
+const en = (h) => new Date(Date.now() + h * 3600 * 1000).toISOString();
+const conGrok = (t, { quota, state }) => {
+  const fs = require("fs"), os = require("os"), path = require("path");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "planner-prueba-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.cpSync(path.join(__dirname, "../plan"), path.join(dir, "plan"), { recursive: true, filter: (s) => !s.startsWith(path.join(__dirname, "../plan/data")) });
+  fs.mkdirSync(path.join(dir, "plan/data")); fs.mkdirSync(path.join(dir, "bin"));
+  // Un grok de mentira que, como el de verdad, solo informa la cuota de sus modelos propios.
+  fs.writeFileSync(path.join(dir, "bin/grok"), `#!/bin/sh
+case "$1" in
+  --version) echo "grok 1.0" ;;
+  models) printf 'You are logged in\\n  - grok-4\\n  - gpt-x\\n  - claude-x\\n' ;;
+  usage) echo '{"usedPercent":8,"period":"monthly","resetsAt":"${quota[0].resetAt}"}' ;;
+esac
+`, { mode: 0o755 });
+  const specs = ["grok:gpt-x", "grok:claude-x", "grok:grok-4"];
+  fs.writeFileSync(path.join(dir, "plan/data/runners.json"), JSON.stringify({ version: 1, scannedAt: en(0), clis: [{ id: "grok", name: "Grok", bin: "grok", auth: true, models: ["grok-4", "gpt-x", "claude-x"], quota, quotaAt: en(0) }], tiers: { alto: specs, medio: [], bajo: [] }, rankings: {}, state }));
+  const { execFileSync } = require("child_process");
+  return (code) => JSON.parse(execFileSync(process.execPath, ["-e", `const r=require("./plan/runners.js");(async()=>{${code}})().then(x=>console.log(JSON.stringify(x)))`], { cwd: dir, encoding: "utf8", env: { ...process.env, PATH: path.join(dir, "bin") + ":/usr/bin:/bin" } }));
+};
+const PROPIOS = (h) => ({ group: "Modelos Grok", window: "mensual", remainingPct: 92, resetAt: en(h) });
+const RESTA = 'const d=r.readRunners();return ["gpt-x","claude-x","grok-4"].map(m=>r.quotaForSpec(d,"grok:"+m)?.remainingPct??null)';
+
+test("grok: un tercero sin cuota agota a todos los terceros, no a los propios", (t) => {
+  const go = conGrok(t, { quota: [PROPIOS(30)], state: {} });
+  assert.deepEqual(go(RESTA), [null, null, 92]);
+  go('return r.markCooldown("grok:gpt-x",{reason:"quota",output:"usage limit"})');
+  assert.deepEqual(go(RESTA), [0, 0, 92]);
+  assert.equal(go('return r.pickRunner("alto",{allowFallbackTier:true})').spec, "grok:grok-4");
+});
+
+test("grok: escanear o consultar la cuota no olvida que los terceros están agotados", (t) => {
+  const go = conGrok(t, { quota: [PROPIOS(30)], state: {} });
+  go('return r.markCooldown("grok:gpt-x",{reason:"quota",output:"usage limit"})');
+  const dato = 'const g=JSON.parse(require("fs").readFileSync("plan/data/runners.json")).clis.find(c=>c.id==="grok");return g.quota.filter(q=>q.learned).length';
+  go("await r.scan();return 1");
+  assert.equal(go(dato), 1);
+  go("await r.refreshQuotas({force:true});return 1");
+  assert.equal(go(dato), 1);
+  assert.deepEqual(go(RESTA), [0, 0, 92]);
+});
+
+test("grok: si solo quedó la pausa de un modelo, se recupera para el grupo y vuelven juntos", (t) => {
+  const go = conGrok(t, { quota: [PROPIOS(30)], state: { "grok:claude-x": { status: "cooldown", reason: "quota", cooldownUntil: en(33) } } });
+  assert.deepEqual(go(RESTA), [0, 0, 92]);
+  const [reset, pausa] = go('const d=r.readRunners();return [r.quotaForSpec(d,"grok:gpt-x").resetAt,d.state["grok:claude-x"].cooldownUntil]');
+  assert.equal(reset, pausa);
+  assert.ok(Date.parse(reset) < Date.now() + 31 * 3600 * 1000);
+  // Reactivar uno los levanta todos.
+  go('return r.markReady("grok:gpt-x")');
+  assert.deepEqual(go(RESTA), [null, null, 92]);
+});
+
+test("grok: una pausa que no es de cuota no afecta a los demás", (t) => {
+  const go = conGrok(t, { quota: [PROPIOS(30)], state: { "grok:claude-x": { status: "cooldown", reason: "manual", cooldownUntil: en(3) } } });
+  assert.deepEqual(go(RESTA), [null, null, 92]);
+});
