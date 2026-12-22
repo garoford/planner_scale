@@ -928,6 +928,9 @@ sl-menu-item.menu-danger::part(label) { color: var(--danger-ink); }
 
 .msg-files { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
 .msg-file-img { display: block; width: 88px; height: 60px; object-fit: cover; border-radius: 7px; border: 1px solid var(--line); }
+.chat-img { flex: none; padding: 0; border: 0; background: none; cursor: zoom-in; }
+.chat-img img { transition: opacity .15s; }
+.chat-img:hover img { opacity: .85; }
 .msg-file-chip {
   max-width: 100%; overflow-wrap: anywhere;
   display: inline-flex; align-items: center; gap: 5px; padding: 4px 8px; border-radius: 7px;
@@ -959,8 +962,8 @@ sl-menu-item.menu-danger::part(label) { color: var(--danger-ink); }
 }
 .comp-chip img { width: 18px; height: 18px; object-fit: cover; border-radius: 4px; flex: none; }
 .comp-chip span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.comp-chip button { border: 0; background: none; color: var(--ink-3); padding: 2px; border-radius: 4px; display: grid; place-items: center; }
-.comp-chip button:hover { color: var(--danger-ink); background: var(--hover); }
+.comp-chip [data-rm-cfile] { border: 0; background: none; color: var(--ink-3); padding: 2px; border-radius: 4px; display: grid; place-items: center; }
+.comp-chip [data-rm-cfile]:hover { color: var(--danger-ink); background: var(--hover); }
 
 .comp-box {
   display: grid; grid-template-columns: minmax(0,1fr); gap: 8px; padding: 12px 10px 8px 14px;
@@ -2756,18 +2759,29 @@ $("#panel").addEventListener("dragover", (e) => { if (!hasFiles(e) || !sel) retu
 $("#panel").addEventListener("dragleave", (e) => { if (!$("#panel").contains(e.relatedTarget)) $("#p-attach").classList.remove("over"); });
 $("#panel").addEventListener("drop", (e) => { if (!hasFiles(e) || !sel) return; e.preventDefault(); $("#p-attach").classList.remove("over"); uploadTo(sel, e.dataTransfer.files); });
 
-/* Visor de imágenes: ← → entre las imágenes de la tarjeta, Esc cierra */
+/* Visor de imágenes: ← → entre las imágenes de la tarjeta o del chat, Esc cierra */
 let viewing = null;
 function openViewer(c, i) {
   const imgs = c.files.filter((f) => !isPdf(f)); if (!imgs.length) return;
   const f = c.files[i], k = Math.max(0, imgs.indexOf(f));
-  viewing = { imgs, k }; showViewer(); $("#viewer").showModal();
+  viewing = { imgs, k, url: fileUrl }; showViewer(); $("#viewer").showModal();
 }
+// Imágenes del chat: las de la conversación, o las que esperan en la caja de escribir
+const chatFileUrl = (f) => "/chat-files/" + encodeURIComponent(f.file);
+function openChatImage(btn) {
+  const all = [...btn.closest("#dock-msgs, #comp-files").querySelectorAll("[data-chat-img]")];
+  viewing = { imgs: all.map((b) => ({ file: b.dataset.chatImg, name: b.title })), k: all.indexOf(btn), url: chatFileUrl, back: btn.dataset.chatImg };
+  showViewer(); $("#viewer").showModal();
+}
+// El chat se repinta mientras el agente responde: el botón de origen puede ser otro al cerrar
+$("#viewer").addEventListener("close", () => {
+  if (viewing?.back && !$("#dock").contains(document.activeElement)) $("#dock").querySelector(`[data-chat-img="${CSS.escape(viewing.back)}"]`)?.focus({ preventScroll: true });
+});
 function showViewer() {
-  const { imgs, k } = viewing, f = imgs[k];
-  $("#viewer-img").src = fileUrl(f); $("#viewer-img").alt = f.name;
+  const { imgs, k, url } = viewing, f = imgs[k];
+  $("#viewer-img").src = url(f); $("#viewer-img").alt = f.name;
   $("#viewer-name").textContent = imgs.length > 1 ? `${f.name} · ${k + 1}/${imgs.length}` : f.name;
-  $("#viewer-open").href = fileUrl(f);
+  $("#viewer-open").href = url(f);
   $("#viewer-prev").hidden = $("#viewer-next").hidden = imgs.length < 2;
 }
 const stepViewer = (d) => { viewing.k = (viewing.k + d + viewing.imgs.length) % viewing.imgs.length; showViewer(); };
@@ -4520,9 +4534,9 @@ function renderComposerCfg(effort, cli, model) {
 
 function messageHTML(m) {
   const files = (m.files || []).length ? `<div class="msg-files">${m.files.map((f) => {
-    const url = "/chat-files/" + encodeURIComponent(f.file);
+    const url = chatFileUrl(f);
     return f.isImage
-      ? `<a href="${url}" target="_blank" rel="noopener" title="${esc(f.name)}"><img class="msg-file-img" src="${url}" alt="${esc(f.name)}" width="88" height="60" loading="lazy"></a>`
+      ? `<button type="button" class="chat-img" data-chat-img="${esc(f.file)}" title="${esc(f.name)}" aria-label="Ver ${esc(f.name)}"><img class="msg-file-img" src="${url}" alt="" width="88" height="60" loading="lazy"></button>`
       : `<a class="msg-file-chip" href="${url}" target="_blank" rel="noopener">${I.clip}<span>${esc(f.name)}</span></a>`;
   }).join("")}</div>` : "";
 
@@ -4795,7 +4809,7 @@ function renderDockNow() {
 
 function renderPendingFiles() {
   $("#comp-files").innerHTML = pendingFiles.map((f, i) => `<span class="comp-chip">
-    ${f.isImage ? `<img src="/chat-files/${encodeURIComponent(f.file)}" alt="">` : ""}
+    ${f.isImage ? `<button type="button" class="chat-img" data-chat-img="${esc(f.file)}" title="${esc(f.name)}" aria-label="Ver ${esc(f.name)}"><img src="${chatFileUrl(f)}" alt=""></button>` : ""}
     <span>${esc(f.name)}</span>
     <button type="button" data-rm-cfile="${i}" aria-label="Quitar ${esc(f.name)}">${I.x}</button>
   </span>`).join("");
@@ -5040,6 +5054,8 @@ $("#dock").addEventListener("click", async (e) => {
   if (tm) { openInterp(tm.dataset.dockTerm, tm.dataset.hive); return; }
   const cpInterp = e.target.closest("[data-copy-interp]");
   if (cpInterp && interp) { copyRef(interpRuns(interp.text)[+cpInterp.dataset.copyInterp]?.out || ""); return; }
+  const chatImg = e.target.closest("[data-chat-img]");
+  if (chatImg) { openChatImage(chatImg); return; }
   const rmFile = e.target.closest("[data-rm-cfile]");
   if (rmFile) { pendingFiles.splice(+rmFile.dataset.rmCfile, 1); renderPendingFiles(); return; }
   const cpCode = e.target.closest("[data-copy-code]");
