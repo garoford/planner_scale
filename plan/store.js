@@ -113,7 +113,7 @@ function updatePlan(mutator) {
 }
 
 /* ---------- Muro append-only (board.jsonl) ---------- */
-function appendBoard({ kind = "info", card = "", agent = "", runner = "", msg = "", hiveId = "" }) {
+function appendBoard({ kind = "info", card = "", agent = "", runner = "", msg = "", hiveId = "", wait = null }) {
   ensureDataDir();
   const k = BOARD_KINDS.has(kind) ? kind : "info";
   const gid = String(hiveId || process.env.PLANNER_HIVE || "").trim();
@@ -126,6 +126,7 @@ function appendBoard({ kind = "info", card = "", agent = "", runner = "", msg = 
     ...(agent ? { agent } : {}),
     ...(runner ? { runner } : {}),
     msg: String(msg || "").trim(),
+    ...(wait ? { wait } : {}),
   };
   fs.appendFileSync(BOARD_FILE, JSON.stringify(entry) + "\n", "utf8");
   return entry;

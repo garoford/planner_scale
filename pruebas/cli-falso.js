@@ -4,6 +4,7 @@
 //   files     archivos que escribe (añade una línea por ejecución)   mark   false: no marca sus pasos
 //   hold      pausa en su ejecución número N, tras escribir          relevo pide relevo en su ejecución N
 //   ampliar   pide esa ruta antes de seguir                          skip   true: ni la toca
+//   espera    si le niegan «ampliar», pausa con --espera             crash  sale con error en su ejecución N, tras escribir
 //   mute      segundos en silencio en su ejecución 1                 writes true: escribe mientras está muda
 const fs = require("fs");
 const path = require("path");
@@ -25,7 +26,7 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
   const run = fs.readdirSync(logDir).filter((f) => f.startsWith(lead + ".")).length + 1;
   let seen = [];
   try { seen = execFileSync("git", ["ls-files"], { encoding: "utf8", stdio: "pipe" }).split("\n").filter(Boolean); } catch {} // workspace: la carpeta no es un repo
-  const out = { run, model: process.env.PLANNER_AGENT, port: process.env.PLANNER_PORT_BASE, seen, prompt, replies: [] };
+  const out = { run, pid: process.pid, model: process.env.PLANNER_AGENT, port: process.env.PLANNER_PORT_BASE, seen, prompt, replies: [] };
   const save = () => fs.writeFileSync(path.join(logDir, `${lead}.${run}.json`), JSON.stringify(out));
   save();
   for (const id of cards) {
@@ -37,10 +38,13 @@ const wait = (ms) => new Promise((r) => setTimeout(r, ms));
       await wait(1000);
     }
     if (o.ampliar) { out.replies.push(plan("ampliar", id, o.ampliar, "--por", "prueba")); save(); }
-    for (const f of o.files || []) {
+    const denied = o.espera && out.replies.at(-1).startsWith("ERROR");
+    for (const f of [...(o.files || []), ...(o.espera && !denied ? [o.ampliar] : [])]) {
       fs.mkdirSync(path.dirname(f), { recursive: true });
       fs.appendFileSync(f, `${id} ejecución ${run}\n`);
     }
+    if (denied) { out.replies.push(plan("hold", id, "Falta tocarlo", "--espera", o.ampliar)); save(); break; }
+    if (o.crash === run) process.exit(1);
     if (o.hold === run) { plan("hold", id, "Falta: algo"); break; }
     if (o.relevo === run) { plan("nota", id, "Relevo: falta la segunda mitad"); break; }
     if (o.mark !== false) card.checklist.forEach((_, i) => plan("check", id, String(i + 1)));

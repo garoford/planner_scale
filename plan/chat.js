@@ -5,7 +5,7 @@ const fs = require("fs");
 const os = require("os");
 const path = require("path");
 const { spawn } = require("child_process");
-const { DATA_DIR, LOGS_DIR, normEffort, logDebug, readBoard, readSwarmState, deleteGroupBoard, clearDebug } = require("./store");
+const { DATA_DIR, LOGS_DIR, normEffort, logDebug, readBoard, activeHolds, readSwarmState, deleteGroupBoard, clearDebug } = require("./store");
 const runners = require("./runners");
 const history = require("./history");
 const { buildChatCommand, createStreamTranslator, stripAnsi } = require("./translator");
@@ -771,7 +771,7 @@ function checkNotices() {
     // Pausas que los intérpretes levantan a mitad de la ejecución: avisan al compositor en el momento
     // (agrupadas) para que resuelva el bloqueo sin esperar a que termine la ola.
     const holdFrom = pend?.holdTs || a.holdNoticeTs || a.noticeTs;
-    const newHolds = readBoard({ limit: 300, hiveId: a.hiveId, kind: "hold" }).filter((e) => e.ts > holdFrom && e.agent === "interprete");
+    const newHolds = readBoard({ limit: 300, hiveId: a.hiveId, kind: "hold" }).filter((e) => e.ts > holdFrom && e.agent === "interprete" && !e.wait); // las que esperan un archivo se reanudan solas
     if (newHolds.length) {
       const wait = HOLD_GROUP_MS - (Date.now() - Date.parse(newHolds.at(-1).ts));
       if (wait > 0) {
@@ -803,7 +803,8 @@ function checkNotices() {
     const during = entries.slice(from).filter((e) => e.ts <= fin.ts);
     const pick = (k) => during.filter((e) => e.kind === k);
     const line = (e) => `- ${e.card ? "[" + e.card + "] " : ""}${e.runner ? e.runner + ": " : ""}${String(e.msg).slice(0, 300)}`;
-    const holds = pick("hold"), errors = pick("error"), merges = pick("merge");
+    const still = new Set(activeHolds(null, { hiveId: a.hiveId }).map((e) => e.id));
+    const holds = pick("hold").filter((e) => !e.wait || still.has(e.id)), errors = pick("error"), merges = pick("merge");
     const quota = [...new Set(pick("quota").map((e) => e.runner).filter(Boolean))];
     const text = [
       `La orquestación de este grupo terminó: ${fin.msg.replace(/^Orquestación finalizada\s*\(?/, "").replace(/\)\s*$/, "")}.`,

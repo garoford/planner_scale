@@ -30,6 +30,7 @@
 //   node plan/cli.js historial [--limit 20] [--buscar txt]  cambios de archivos hechos desde General
 //   node plan/cli.js post <tipo> "msg" [--tarjeta c7] [--agente id]   publica en board.jsonl
 //   node plan/cli.js hold [c7] "motivo"                     detiene una tarjeta o toda la colmena
+//                    [--espera ruta1,ruta2]                 …hasta que se integre la tarjeta que tiene esas rutas
 //   node plan/cli.js unhold [c7]                            libera un hold activo
 //   node plan/cli.js swarm [opciones]                       ejecuta tarjetas en paralelo con git worktrees
 const fs = require("fs");
@@ -89,7 +90,8 @@ const repoOf = (rel) => {
   while (d.startsWith(ROOT)) { if (fs.existsSync(path.join(d, ".git"))) return d; d = path.dirname(d); }
   return "";
 };
-function widenScope(S, c, raw, por) {
+// Con wait no concede nada: devuelve qué rutas espera y qué tarjetas las tienen (hold --espera).
+function widenScope(S, c, raw, por, { wait = false } = {}) {
   if (c.col !== "curso" || !c.lease) die(`${c.id} no está en ejecución: cambia su scope con set ${c.id} scope "…"`);
   const lead = c.lease.tramo || c.id;
   if (process.env.PLANNER_CARD && process.env.PLANNER_CARD !== lead) die(`${c.id} no es tu tarjeta`);
@@ -108,14 +110,24 @@ function widenScope(S, c, raw, por) {
     for (const base of [ROOT, wt]) if (fs.existsSync(path.join(base, rel)) && fs.statSync(path.join(base, rel)).isDirectory()) die(`"${p}" es una carpeta: pide archivos concretos`);
     return rel;
   }).filter((p) => !mine.some((x) => scopesOverlap([p], x.scope || [])));
-  if (!paths.length) { console.log(`✓ ${c.id}: ya estaba en tu scope`); return false; }
+  if (!paths.length) {
+    if (wait) die("eso ya está en tu scope: sigue sin pausar");
+    console.log(`✓ ${c.id}: ya estaba en tu scope`);
+    return false;
+  }
   const used = mine.reduce((n, x) => n + (x.lease.extra || 0), 0);
   if (used + paths.length > MAX_EXTRA_SCOPE) die(`ya pediste ${used} archivo${used === 1 ? "" : "s"} de más (máximo ${MAX_EXTRA_SCOPE}): el scope está mal planteado, usa hold`);
   const repos = new Set(mine.flatMap((x) => x.scope || []).map(repoOf));
+  const owners = new Set();
   for (const p of paths) {
     if (!repos.has(repoOf(p))) die(`"${p}" está en un repo que no tienes en tu worktree: usa hold`);
     const other = S.cards.find((x) => x.col === "curso" && !mine.includes(x) && scopesOverlap([p], x.scope || []));
-    if (other) die(`"${p}" lo tiene en curso ${other.id} (${other.title}): no lo toques; si es imprescindible, usa hold`);
+    if (other && !wait) die(`"${p}" lo tiene en curso ${other.id} (${other.title}): no lo toques. Avanza todo lo que no dependa de él; si es imprescindible, ejecuta hold ${c.id} "<qué te falta hacer ahí>" --espera ${p} y termina: la tarjeta sigue sola, con tu avance, cuando ${other.id} se integre`);
+    if (other) owners.add(other.id);
+  }
+  if (wait) {
+    if (!owners.size) die(`${paths.join(", ")} ya está libre: pídelo con ampliar ${c.id} ${paths.join(" ")} --por "motivo" y sigue`);
+    return { paths, cards: [...owners] };
   }
   c.scope.push(...paths);
   c.lease.extra = (c.lease.extra || 0) + paths.length;
@@ -401,13 +413,22 @@ async function handleSwarmCommands() {
   }
   if (cmd === "hold") {
     const hiveId = flag("grupo") || process.env.PLANNER_HIVE || "";
+    const espera = parseList(flag("espera"));
     const hasCard = args.length >= 2 && /^c\d+$/i.test(args[0]);
     const cardId = hasCard ? args[0] : "";
     const msg = hasCard ? args.slice(1).join(" ") : args.join(" ");
-    if (!msg.trim()) die('uso: hold [cN] "motivo" [--grupo id]');
+    if (!msg.trim()) die('uso: hold [cN] "motivo" [--espera ruta1,ruta2] [--grupo id]');
     // Una pausa de un intérprete (lo lanza swarm con PLANNER_CARD) avisa al compositor en el momento.
     const byWorker = Boolean(process.env.PLANNER_CARD);
-    const e = appendBoard({ kind: "hold", card: cardId, msg, hiveId, ...(byWorker ? { agent: "interprete", runner: process.env.PLANNER_AGENT || "" } : {}) });
+    const post = (extra = {}) => appendBoard({ kind: "hold", card: cardId, msg, hiveId, ...(byWorker ? { agent: "interprete", runner: process.env.PLANNER_AGENT || "" } : {}), ...extra });
+    // Con --espera la pausa se levanta sola. Se mira y se anota con el lock puesto, para que la otra
+    // tarjeta no se integre entre medias.
+    const e = !espera.length ? post() : withLock(() => {
+      const { plan: S } = readPlan();
+      const c = S.cards.find((x) => x.id === cardId) || die('--espera necesita la tarjeta: hold cN "motivo" --espera ruta');
+      const wait = widenScope(S, c, espera, msg, { wait: true });
+      return post({ wait, msg: `${msg.trim()} · Espera ${wait.paths.join(", ")} (en curso en ${wait.cards.join(", ")}): se reanuda sola cuando se integre` });
+    });
     console.log(`✓ HOLD activo [${cardId || "GLOBAL"}]: ${e.msg}`);
     return true;
   }

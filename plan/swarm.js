@@ -92,10 +92,12 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
   }
   if (handoff) {
     lines.push(
-      handoff.reason === "timeout" ? "\n## Relevo por tiempo límite" : "\n## Relevo por cuota (handoff en caliente)",
+      { timeout: "\n## Relevo por tiempo límite", error: "\n## Relevo por error" }[handoff.reason] || "\n## Relevo por cuota (handoff en caliente)",
       handoff.reason === "timeout"
         ? `El agente anterior (${handoff.prevRunner}) llegó al tiempo límite sin terminar esta tarjeta. Lee primero las notas de la tarjeta (las líneas «Avance:» dicen lo que ya hizo, también fuera del worktree), comprueba ese estado y ve directo a lo que falta: no repitas lo hecho ni la exploración.`
-        : `El agente anterior (${handoff.prevRunner}) se quedó sin tokens/cuota a mitad de esta tarjeta.`,
+        : handoff.reason === "error"
+          ? `El CLI del agente anterior (${handoff.prevRunner}) se cerró con un error a mitad de esta tarjeta.`
+          : `El agente anterior (${handoff.prevRunner}) se quedó sin tokens/cuota a mitad de esta tarjeta.`,
       handoff.hadChanges
         ? (ws?.inPlace
           ? "El avance parcial del agente anterior está en los archivos. Antes de reescribir nada, revisa qué cambió en las rutas del scope (`git status` y `git diff` en su repo, si tiene), conserva lo útil y completa los pasos pendientes del checklist."
@@ -105,7 +107,7 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
   } else if (ws?.reused) {
     lines.push(
       "\n## Intento anterior",
-      "Tu rama ya trae commits de un intento anterior de esta tarjeta (quedó en pausa o sin integrar: lee el motivo en las notas y en el tablero, p. ej. un «Error en verificación» o lo que faltaba y ya se resolvió). Revisa `git log` y `git diff` contra la rama base, conserva lo hecho, corrige lo que falló y completa los pasos pendientes del checklist: no la rehagas desde cero.",
+      "Tu rama ya trae commits de un intento anterior de esta tarjeta (quedó en pausa, detenida o sin integrar: lee el motivo en las notas y en el tablero, p. ej. un «Error en verificación» o lo que faltaba y ya se resolvió). Revisa `git log` y `git diff` contra la rama base, conserva lo hecho, corrige lo que falló y completa los pasos pendientes del checklist: no la rehagas desde cero.",
       ws.stale ? "Tu rama no se pudo poner al día con la rama base porque hay conflictos: mira en la base (`git show <rama base>:<ruta>`) lo que se haya integrado desde entonces." : "Tu rama ya está al día con la rama base.",
     );
   }
@@ -134,7 +136,7 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
     `- Si un paso no puedes hacerlo (por ejemplo, una revisión visual sin navegador), no lo marques: deja node "${cliPath}" nota ${idRef} "Paso <n> pendiente: <motivo>" y sigue con el resto.`,
     `- Para publicar contratos o hallazgos: node "${cliPath}" post contract "…" --tarjeta ${idRef}`,
     `- Si algo bloquea la tarea o falta una decisión del usuario, NO improvises: ejecuta node "${cliPath}" hold ${tramo ? "<id de la tarjeta bloqueada>" : card.id} "Falta: <contrato, función o archivo exacto> · Dónde: <ruta> · Para: <qué necesitas hacer con ello>" y detente.${tramo ? " Lo que ya terminaste de las tarjetas anteriores se integra igual." : ""} Sé concreto: el compositor junta las pausas con la misma causa y las resuelve de una vez.`,
-    ...(card.scope?.length ? [`- Si necesitas cambiar un archivo concreto fuera de tu scope, pídelo ANTES de tocarlo: node "${cliPath}" ampliar ${idRef} <ruta> --por "motivo". Si responde ✓, es tuyo y sigues; si lo rechaza, no lo toques: usa hold.`] : []),
+    ...(card.scope?.length ? [`- Si necesitas cambiar un archivo concreto fuera de tu scope, pídelo ANTES de tocarlo: node "${cliPath}" ampliar ${idRef} <ruta> --por "motivo". Si responde ✓, es tuyo y sigues; si lo rechaza, no lo toques y haz lo que diga la respuesta (si otra tarjeta lo tiene, será una pausa con --espera, que se levanta sola).`] : []),
     ...(limitMs > 0 ? [`- Si no vas a terminar a tiempo, no esperes al corte: deja el código coherente, marca los pasos hechos, ejecuta node "${cliPath}" nota ${idRef} "Relevo: <qué falta y por dónde seguir>" y termina. Otro intérprete sigue desde tu worktree.`] : []),
     "- Antes de pausar, comprueba que lo que falta no está ya en el tablero como contrato o hallazgo de otra tarjeta.",
     portBase ? `- Otros intérpretes trabajan a la vez en esta máquina. Si levantas servicios para probar (servidor, base de datos, front…), usa SOLO puertos de tu rango ${portBase}–${portBase + 99} (variable de entorno PLANNER_PORT_BASE=${portBase}), nunca los puertos por defecto del proyecto; si el proyecto no deja elegir puerto, pásale el tuyo por variable de entorno o argumento. Apágalos al terminar.` : "",
@@ -217,6 +219,28 @@ function findReadyCards(plan, { planFilter, cardFilter, inFlightCards, holds, al
     activeScopes.push(sc);
   }
   return selected;
+}
+
+// Pausas con --espera que ya pueden seguir: las tarjetas que tenían sus archivos se integraron (o ya no
+// existen). Si dos pausas se esperan entre sí, sigue primero la más antigua. La que aún corre no cuenta:
+// su intérprete todavía está cerrando.
+function freedWaits(plan, holds, board, runningIds = []) {
+  const doneCol = (plan.columns[plan.columns.length - 1] || {}).id || "hecho";
+  const waits = new Map(holds.filter((h) => h.card && h.wait?.cards?.length).map((h) => [h.card, h]));
+  const blockers = (h) => h.wait.cards.filter((id) => {
+    const c = plan.cards.find((x) => x.id === id);
+    return c && c.col !== doneCol && !board.some((e) => e.kind === "merge" && e.card === id && e.ts >= h.ts);
+  });
+  const reach = (id, seen = new Set()) => {
+    for (const b of waits.has(id) ? blockers(waits.get(id)) : []) if (!seen.has(b)) { seen.add(b); reach(b, seen); }
+    return seen;
+  };
+  return [...waits.values()].filter((h) => {
+    if (runningIds.includes(h.card) || plan.cards.find((c) => c.id === h.card)?.col !== "listo") return false;
+    const left = blockers(h);
+    const loop = [...reach(h.card)].filter((id) => reach(id).has(h.card));
+    return left.every((id) => loop.includes(id)) && loop.every((id) => waits.get(id).ts >= h.ts);
+  });
 }
 
 // Tramo: si la única tarjeta pendiente que depende de esta solo espera por ella (y por las anteriores del
@@ -328,9 +352,40 @@ async function prepareWorktree(repoRoot, cardId, { reuse = false } = {}) {
   return { wtPath, branch, reused: res.resumed, stale: Boolean(res.stale) };
 }
 
+// Commit con lo que haya sin guardar en un worktree (nunca plan/data). Devuelve si había algo.
+async function saveWip(wtPath, msg) {
+  // Con una fusión a medias (la abre el integrador) no se guarda: metería marcas de conflicto, y lo de la
+  // tarjeta ya está en commits.
+  if ((await execGit(["rev-parse", "-q", "--verify", "MERGE_HEAD"], wtPath)).ok) return false;
+  const add = () => execGit(["add", "-A", "--", ".", ":!plan/data"], wtPath);
+  let res = await add();
+  if (!res.ok && /index\.lock/.test(res.out)) {
+    // Un git del intérprete cortado a la mitad deja su candado; ese intérprete ya no existe.
+    const lock = await execGit(["rev-parse", "--path-format=absolute", "--git-path", "index.lock"], wtPath);
+    if (lock.ok) fs.rmSync(lock.stdout, { force: true });
+    res = await add();
+  }
+  if (!res.ok) throw new Error(`no se pudo guardar el avance: ${res.out}`);
+  if ((await execGit(["diff", "--cached", "--quiet"], wtPath)).ok) return false;
+  const cm = await execGit(["commit", "--no-verify", "-m", msg], wtPath);
+  if (!cm.ok) throw new Error(`no se pudo guardar el avance: ${cm.out}`);
+  return true;
+}
+
+// Worktree que dejó una ejecución que murió de golpe (kill -9, apagón): guarda su avance antes de rehacerlo.
+// Se comprueba que sea el worktree de esa rama: una carpeta suelta resolvería al repo principal.
+async function rescueWorktree(wtPath, branch) {
+  if (!fs.existsSync(wtPath)) return;
+  const top = await execGit(["rev-parse", "--show-toplevel"], wtPath);
+  const head = await execGit(["symbolic-ref", "--short", "HEAD"], wtPath);
+  if (!top.ok || fs.realpathSync(top.stdout) !== fs.realpathSync(wtPath) || head.stdout !== branch) return;
+  await saveWip(wtPath, `wip(${branch.replace(/^plan\//, "")}): avance recuperado de una ejecución cortada`);
+}
+
 // Crea el worktree de una tarjeta. Si su rama ya trae commits propios (un intento anterior que falló al
 // verificar o se cortó en otra ejecución), sigue sobre esa rama en vez de borrarla: es trabajo hecho.
 async function addWorktree(repoRoot, wtPath, branch) {
+  await rescueWorktree(wtPath, branch);
   await cleanupWorktree(repoRoot, wtPath, branch, false);
   await execGit(["worktree", "prune"], repoRoot);
   const ahead = await execGit(["rev-list", "--count", `HEAD..${branch}`], repoRoot);
@@ -617,7 +672,10 @@ async function runSwarm(opts = {}) {
   // 3. Dry-run: muestra qué ola arrancaría ahora sin tocar nada
   if (dryRun) {
     const { plan } = readPlan();
-    const holds = activeHolds(null, { hiveId });
+    const board = readBoard({ limit: 0, hiveId });
+    const all = activeHolds(board);
+    const freed = freedWaits(plan, all, board);
+    const holds = all.filter((h) => !freed.includes(h));
     const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards: [], holds, allowUnscoped });
     log(`# Dry-run orquestación${hiveId ? " (" + hiveId + ")" : ""} · rama base: ${baseLabel} · paralelo máx: ${maxParallel} · cuota mín: ${minQuotaPct ?? rData.minQuotaPct}%`);
     const up = usefulParallel(plan, { planFilter, hiveId });
@@ -721,7 +779,13 @@ async function runSwarm(opts = {}) {
   // Cola Single-Writer para integrar ramas a la rama base una por una. El commit y la primera prueba van
   // antes, en el worktree de cada intérprete y en paralelo: en la cola solo queda lo que toca la rama base.
   function enqueueMerge(job) {
-    const onErr = (err) => appendBoard({ kind: "error", card: job.card.id, runner: job.runner.spec, hiveId, msg: `Error en integrador: ${err.message}` });
+    const onErr = async (err) => {
+      appendBoard({ kind: "error", card: job.card.id, runner: job.runner.spec, hiveId, msg: `Error en integrador: ${err.message}` });
+      releaseCards((job.cards || job.card.chain || [job.card]).map((c) => c.id), { onlyRunning: true });
+      failedCards.add(job.card.id);
+      stats.failed++;
+      await keepAndClean(job.ws, job.card, "antes de un error al integrar", job.runner);
+    };
     return verifyWorktree(job).then((ok) => {
       if (!ok) return;
       // En la cola ya no usa ningún modelo: libera su puesto de intérprete (su scope sigue reservado).
@@ -959,6 +1023,30 @@ async function runSwarm(opts = {}) {
     }
   });
 
+  // Guarda en un commit el avance del worktree para que otro agente lo continúe. Devuelve si la rama trae algo.
+  const commitProgress = async (ws, card, why, runner) => {
+    let had = ws.inPlace; // en la carpeta del proyecto el avance ya queda en los archivos: no hay rama que guardar
+    for (const r of ws.repos) {
+      if (await saveWip(r.wtPath, `wip(${card.id}): avance parcial ${why} (${runner.spec})`)) { had = true; continue; }
+      const ahead = await execGit(["rev-list", "--count", `${r.baseBranch}..${r.branch}`], r.root);
+      if (+ahead.stdout > 0) had = true;
+    }
+    return had;
+  };
+  // Cierra el worktree dejando el avance en su rama. Si no se pudo guardar, el worktree se queda como está y
+  // se recupera al relanzar la tarjeta.
+  const keepAndClean = async (ws, card, why, runner) => {
+    if (!ws) return false;
+    try {
+      const kept = await commitProgress(ws, card, why, runner);
+      await cleanupWorkspace(ws, !kept);
+      return kept;
+    } catch (err) {
+      appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `${err.message}. El worktree se conserva y se recupera al relanzar la tarjeta.` });
+      return true;
+    }
+  };
+
   // Hora de corte, para que la CLI avise al intérprete cuando le queda poco.
   const setLimit = (ids, at) => updatePlan((S) => {
     for (const id of ids) {
@@ -1013,6 +1101,13 @@ async function runSwarm(opts = {}) {
       const wt0 = Date.now();
       ws = await prepareWorkspace(project, card, { reuse: Boolean(handoff?.hadChanges) });
       logDebug({ src: "swarm", op: "worktree_create", hiveId, card: card.id, runner: runner.spec, ok: true, ms: Date.now() - wt0, meta: { reused: ws.reused, inPlace: ws.inPlace, repos: ws.repos.map((r) => r.rel || ".") } });
+
+      // Detenida mientras se preparaba el worktree: no arranca el intérprete.
+      if (stopping) {
+        releaseCards(ids, { onlyRunning: true });
+        await keepAndClean(ws, card, "al detener", runner);
+        return;
+      }
 
       const { plan } = readPlan();
       const prompt = buildWorkerPrompt({
@@ -1097,28 +1192,10 @@ async function runSwarm(opts = {}) {
       runners.markRunResult(runner.spec, { ok: res.ok, durationMs: res.durationMs });
 
       if (stopping) {
-        await cleanupWorkspace(ws, true);
+        const kept = await keepAndClean(ws, card, "al detener", runner);
+        if (kept && !ws.inPlace) log(`■ [${card.id}] detenida; avance conservado en ${branch}`);
         return;
       }
-
-      // Guarda en un commit el avance del worktree para que otro agente lo continúe. Devuelve si había algo.
-      const commitProgress = async (why) => {
-        // En la carpeta del proyecto el avance ya queda en los archivos: no hay rama que guardar.
-        let hadChanges = ws.inPlace;
-        for (const r of ws.repos) {
-          await execGit(["add", "-A", "--", ".", ":!plan/data"], r.wtPath);
-          const diff = await execGit(["diff", "--cached", "--quiet"], r.wtPath);
-          if (!diff.ok) {
-            const wip = await execGit(["commit", "--no-verify", "-m", `wip(${card.id}): avance parcial ${why} (${runner.spec})`], r.wtPath);
-            if (!wip.ok) throw new Error(`no se pudo guardar el avance${r.rel ? ` en ${r.rel}` : ""}: ${wip.out}`);
-            hadChanges = true;
-          } else {
-            const ahead = await execGit(["rev-list", "--count", `${r.baseBranch}..${r.branch}`], r.root);
-            if (+ahead.stdout > 0) hadChanges = true;
-          }
-        }
-        return hadChanges;
-      };
 
       // ¿El trabajador levantó un HOLD o movió la tarjeta a Por definir?
       const holdsNow = activeHolds(null, { hiveId });
@@ -1126,9 +1203,9 @@ async function runSwarm(opts = {}) {
       const stopAt = ids.findIndex((id) => holdsNow.some((h) => h.card === id) || latestCards.find((x) => x.id === id)?.col === "definir");
       if (stopAt === 0) {
         // Lo avanzado queda en su rama: al quitar la pausa se sigue desde ahí, también en otra ejecución.
-        const kept = await commitProgress("antes de la pausa");
-        await cleanupWorkspace(ws, !kept);
+        const kept = await keepAndClean(ws, card, "antes de la pausa", runner);
         handoffByCard.delete(card.id);
+        tried.delete(runner.spec); // pausar no es fallar: puede retomarla el mismo modelo
         releaseCards(ids, { onlyRunning: true });
         log(`⏸ [${card.id}] pausada por HOLD/Por definir${kept && !ws.inPlace ? `; avance conservado en ${branch}` : ""}`);
         return;
@@ -1145,7 +1222,7 @@ async function runSwarm(opts = {}) {
       // ¿Se quedó sin tokens / cuota a mitad de la tarea?
       // Conserva el avance parcial del worktree y cede la tarjeta a otro CLI del MISMO tier.
       const saveProgress = async (reason) => {
-        const hadChanges = await commitProgress("antes de relevo");
+        const hadChanges = await commitProgress(ws, card, "antes de relevo", runner);
         if (!hadChanges) await cleanupWorkspace(ws, true);
         handoffByCard.set(card.id, { prevRunner: runner.spec, hadChanges, reason });
         return hadChanges;
@@ -1202,6 +1279,7 @@ async function runSwarm(opts = {}) {
           log(`↻ [${card.id}] ${runner.spec} llegó al tiempo límite (${mins}m); ${hadChanges ? "avance conservado, " : ""}sigue otro modelo`);
         } else {
           appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Tiempo límite (${mins} min) y sin más modelos que probar.${hadChanges ? ` ${ws.inPlace ? " El avance queda en los archivos." : ` El avance queda en la rama plan/${card.id}.`}` : ""} Divide la tarjeta en pasos más cortos o súbele el límite (node plan/cli.js set ${card.id} minutos <N>).` });
+          if (hadChanges) await cleanupWorkspace(ws, false);
           failedCards.add(card.id);
           stats.failed++;
           log(`✗ [${card.id}] tiempo límite en ${runner.spec} (${mins}m)`);
@@ -1212,15 +1290,16 @@ async function runSwarm(opts = {}) {
       // Otro fallo
       if (!res.ok) {
         const why = `exit ${res.code}`;
-        appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Falló (${why}). Log: ${path.relative(repoRoot, logFile)}` });
+        const hadChanges = await saveProgress("error");
+        const saved = hadChanges && !ws.inPlace;
+        appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: `Falló (${why}).${saved ? ` Avance conservado en la rama ${branch}.` : ""} Log: ${path.relative(repoRoot, logFile)}` });
         releaseCards(ids);
-        await cleanupWorkspace(ws, true);
-        handoffByCard.delete(card.id);
         const alt = runners.pickRunner(card.tier || "medio", { exclude: [...tried], minQuotaPct, allowFallbackTier: true, hiveId, prefer: card.models || [], long: isLongCard(card) });
         if (alt && tried.size < 2) {
           stats.retried++;
-          log(`↻ [${card.id}] falló en ${runner.spec} (${why}); reintentando con ${alt.spec}`);
+          log(`↻ [${card.id}] falló en ${runner.spec} (${why}); reintentando con ${alt.spec}${saved ? " (avance conservado)" : ""}`);
         } else {
+          if (hadChanges) await cleanupWorkspace(ws, false);
           failedCards.add(card.id);
           stats.failed++;
           log(`✗ [${card.id}] falló en ${runner.spec} (${why})`);
@@ -1234,7 +1313,7 @@ async function runSwarm(opts = {}) {
     } catch (err) {
       appendBoard({ kind: "error", card: card.id, runner: runner.spec, hiveId, msg: err.message });
       releaseCards(ids, { onlyRunning: true });
-      if (ws) await cleanupWorkspace(ws, false);
+      await keepAndClean(ws, card, "antes de un error", runner);
       failedCards.add(card.id);
       stats.failed++;
     } finally {
@@ -1250,8 +1329,25 @@ async function runSwarm(opts = {}) {
   try {
     while (!stopping) {
       releaseExpiredLeases(timeoutMs, hiveId);
+      const board = readBoard({ limit: 0, hiveId });
+      let holds = activeHolds(board);
+      const freed = freedWaits(readPlan().plan, holds, board, [...workers.values()].flatMap((w) => w.chain || [w.cardId]));
+      if (freed.length) {
+        // El archivo que esperaba pasa a su scope: así nadie más lo toma mientras la tarjeta sigue.
+        updatePlan((S) => {
+          for (const h of freed) {
+            const c = S.cards.find((x) => x.id === h.card);
+            c.scope = [...new Set([...(c.scope || []), ...h.wait.paths])];
+            c.notes = (c.notes ? c.notes + "\n" : "") + `Scope ampliado: ${h.wait.paths.join(", ")} (lo tenía ${h.wait.cards.join(", ")} y ya está libre; la pausa se levantó sola)`;
+          }
+        });
+        for (const h of freed) {
+          appendBoard({ kind: "unhold", card: h.card, agent: "swarm", hiveId, msg: `${h.wait.paths.join(", ")} ya está libre: se reanuda sola` });
+          log(`▶ [${h.card}] se reanuda: ${h.wait.paths.join(", ")} ya está libre`);
+        }
+        holds = holds.filter((h) => !freed.includes(h));
+      }
       const { plan } = readPlan();
-      const holds = activeHolds(null, { hiveId });
       // Lo que corre ocupa el scope de todo su tramo, no solo el de la tarjeta que lo encabeza.
       // Se suma lo que haya pedido después con «ampliar». Sin scope es exclusiva y sigue siéndolo.
       const inFlightCards = [...workers.values()].map((w) => {
@@ -1344,4 +1440,4 @@ if (require.main === module) {
   runCli().catch((e) => { console.error("✗ " + e.message); process.exit(1); });
 }
 
-module.exports = { runSwarm, runCli, findReadyCards, buildWorkerPrompt, provisionDeps, usefulParallel };
+module.exports = { runSwarm, runCli, findReadyCards, buildWorkerPrompt, provisionDeps, usefulParallel, freedWaits };

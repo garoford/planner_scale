@@ -218,6 +218,127 @@ test("detener durante la prueba devuelve la tarjeta a Listo con su rama", async 
   assert.equal(p.ramas(), "plan/c1");
 });
 
+// Detiene la ejecución (o la mata) cuando el intérprete de c1 ya escribió algo en su worktree.
+const alEscribir = (p, fn) => {
+  let sent = false;
+  return { onOut: (_, ch) => {
+    if (sent) return;
+    sent = true;
+    const iv = setInterval(() => {
+      if (!fs.existsSync(path.join(p.dir, "plan/data/.worktrees/c1/c1-vivo.txt"))) return;
+      clearInterval(iv); fn(ch);
+    }, 100);
+  } };
+};
+
+test("detener con el intérprete trabajando conserva su avance", async (t) => {
+  const p = proyecto(t);
+  p.nueva({ files: ["src/1"], mute: 60, writes: true });
+  await p.swarm([], alEscribir(p, (ch) => ch.kill("SIGTERM")));
+  assert.equal(p.card("c1").col, "listo");
+  assert.equal(p.ramas(), "plan/c1");
+  const { out } = await p.swarm();
+  assert.ok(p.runs("c1")[1].seen.includes("c1-vivo.txt"));
+  assert.equal(p.card("c1").col, "hecho", out);
+  assert.equal(p.ramas(), "");
+});
+
+test("si la ejecución muere de golpe, lo que quedó sin commit se recupera", async (t) => {
+  const p = proyecto(t);
+  p.nueva({ files: ["src/1"], mute: 60, writes: true });
+  await p.swarm([], alEscribir(p, (ch) => { ch.kill("SIGKILL"); process.kill(p.runs("c1")[0].pid, "SIGKILL"); }));
+  p.edit((S) => { S.cards[0].col = "listo"; delete S.cards[0].lease; });
+  const { out } = await p.swarm();
+  assert.ok(p.runs("c1")[1].seen.includes("c1-vivo.txt"));
+  assert.equal(p.card("c1").col, "hecho", out);
+  assert.match(p.git("log", "--oneline"), /avance recuperado/);
+});
+
+test("si el CLI falla a mitad, otro modelo sigue con su avance", async (t) => {
+  const p = proyecto(t);
+  p.nueva({ files: ["src/1"], crash: 1 });
+  const { out } = await p.swarm();
+  const [a, b] = p.runs("c1");
+  assert.notEqual(a.model, b.model);
+  assert.match(b.prompt, /## Relevo por error/);
+  assert.equal(p.lee("src/1"), "c1 ejecución 1\nc1 ejecución 2\n");
+  assert.equal(p.card("c1").col, "hecho", out);
+  assert.equal(p.ramas(), "");
+});
+
+test("si el CLI falla y no hay más modelos, la rama queda", async (t) => {
+  const p = proyecto(t, { models: ["m1"] });
+  p.nueva({ files: ["src/1"], crash: 1 });
+  await p.swarm();
+  assert.equal(p.card("c1").col, "listo");
+  assert.equal(p.ramas(), "plan/c1");
+  assert.match(p.git("show", "plan/c1:src/1"), /ejecución 1/);
+});
+
+test("si el commit al integrar falla, la tarjeta vuelve a Listo con su avance", async (t) => {
+  const p = proyecto(t);
+  p.nueva({ files: ["src/1"] });
+  fs.writeFileSync(path.join(p.dir, ".git/hooks/pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+  const { out } = await p.swarm();
+  assert.equal(p.card("c1").col, "listo", out);
+  assert.match(p.git("show", "plan/c1:src/1"), /ejecución 1/);
+});
+
+test("la que espera un archivo de otra se reanuda sola, con su avance y el mismo modelo", async (t) => {
+  const p = proyecto(t, { models: ["m1"] });
+  p.nueva({ files: ["src/x"], mute: 6 });
+  p.nueva({ files: ["src/2"], ampliar: "src/x", espera: true });
+  const { out } = await p.swarm();
+  const [a, b] = p.runs("c2");
+  assert.match(a.replies[0], /--espera src\/x/);
+  assert.match(a.replies[1], /HOLD activo/);
+  assert.match(out, /▶ \[c2\] se reanuda/);
+  assert.ok(b.seen.includes("src/2") && b.seen.includes("src/x"));
+  assert.deepEqual(p.cols(), { c1: "hecho", c2: "hecho" }, out);
+  assert.equal(p.lee("src/x"), "c1 ejecución 1\nc2 ejecución 2\n");
+  assert.equal(p.runs("c2").length, 2);
+  assert.equal(p.ramas(), "");
+});
+
+test("si la que tiene el archivo no se integra, la pausa sigue hasta que lo haga", async (t) => {
+  const p = proyecto(t, { models: ["m1"] });
+  p.nueva({ files: ["src/x"], mute: 6, crash: 1 });
+  p.nueva({ files: ["src/2"], ampliar: "src/x", espera: true });
+  await p.swarm();
+  assert.deepEqual(p.cols(), { c1: "listo", c2: "listo" });
+  assert.match(p.cli(["board"]), /Holds activos\n.*\[c2\]/);
+  const { out } = await p.swarm();
+  assert.deepEqual(p.cols(), { c1: "hecho", c2: "hecho" }, out);
+});
+
+test("dos pausas que se esperan entre sí no se quedan bloqueadas", () => {
+  const { freedWaits } = require("../plan/swarm.js");
+  const col = (id, c = "listo") => ({ id, col: c });
+  const w = (card, ts, ...cards) => ({ card, ts, wait: { cards, paths: ["x"] } });
+  const go = (cards, holds, board = [], run = []) => freedWaits({ columns: [{ id: "listo" }, { id: "hecho" }], cards }, holds, board, run).map((h) => h.card);
+  assert.deepEqual(go([col("c1"), col("c2")], [w("c1", "2", "c2"), w("c2", "1", "c1")]), ["c2"]);
+  // Con un tercero fuera del círculo que sigue sin integrarse, nadie avanza todavía.
+  assert.deepEqual(go([col("c1"), col("c2"), col("c3")], [w("c1", "2", "c2"), w("c2", "1", "c1", "c3")]), []);
+  assert.deepEqual(go([col("c1"), col("c2", "curso")], [w("c1", "1", "c2")]), []);
+  assert.deepEqual(go([col("c1"), col("c2", "hecho")], [w("c1", "1", "c2")]), ["c1"]);
+  assert.deepEqual(go([col("c1"), col("c2", "hecho")], [w("c1", "1", "c2")], [], ["c1"]), []);
+  assert.deepEqual(go([col("c1"), col("c2")], [w("c1", "1", "c2")], [{ kind: "merge", card: "c2", ts: "3" }]), ["c1"]);
+  assert.deepEqual(go([col("c1")], [w("c1", "1", "c9")]), ["c1"]);
+});
+
+test("--espera solo vale para lo que tiene otra tarjeta en curso", (t) => {
+  const p = proyecto(t);
+  p.nueva({}, { scope: "src/a" });
+  p.nueva({}, { scope: "src/b" });
+  p.edit((S) => { for (const c of S.cards) { c.col = "curso"; c.lease = { runner: "x", startedAt: new Date().toISOString() }; } });
+  const yo = { PLANNER_CARD: "c1" };
+  p.rechaza(["hold", "c1", "m", "--espera", "src/libre"], /ya está libre/, yo);
+  p.rechaza(["hold", "c1", "m", "--espera", "src/a"], /ya está en tu scope/, yo);
+  p.rechaza(["hold", "motivo", "--espera", "src/b"], /necesita la tarjeta/, yo);
+  assert.doesNotMatch(p.cli(["board"]), /Holds activos/);
+  assert.match(p.cli(["hold", "c1", "m", "--espera", "src/b"], yo), /Espera src\/b \(en curso en c2\)/);
+});
+
 test("ampliar concede un archivo libre a un intérprete en marcha", async (t) => {
   const p = proyecto(t);
   p.nueva({ files: ["src/1", "app/[id].tsx"], ampliar: "app/[id].tsx" }, { scope: "src/1" });
