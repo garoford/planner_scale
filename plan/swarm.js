@@ -29,21 +29,33 @@ function execGit(args, cwd) {
   });
 }
 
-function execShell(cmd, cwd, timeoutMs = 180_000) {
+// Límite de la prueba de --test: una suite completa tarda más que un comando suelto.
+const TEST_TIMEOUT_MS = Math.max(1, Number(process.env.PLANNER_TEST_TIMEOUT_MIN) || 10) * 60 * 1000;
+
+function execShell(cmd, cwd, { timeoutMs = TEST_TIMEOUT_MS, env = {}, children = null } = {}) {
   return new Promise((resolve) => {
-    const child = spawn(cmd, { cwd, shell: true, stdio: ["ignore", "pipe", "pipe"] });
+    // Grupo de procesos propio: al cortarla se cierran también los servicios que haya levantado.
+    const child = spawn(cmd, { cwd, shell: true, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], env: { ...process.env, ...env } });
+    children?.add(child);
     let out = "";
     const keep = (d) => { out = (out + String(d)).slice(-16384); };
     child.stdout.on("data", keep);
     child.stderr.on("data", keep);
     let timedOut = false;
-    const t = setTimeout(() => { timedOut = true; try { child.kill("SIGTERM"); } catch {} }, timeoutMs);
+    const t = setTimeout(() => {
+      timedOut = true;
+      out += `\n[planner] La prueba pasó de ${Math.round(timeoutMs / 60000)} min y se cortó (PLANNER_TEST_TIMEOUT_MIN lo cambia).`;
+      killTree(child, "SIGTERM");
+      setTimeout(() => killTree(child, "SIGKILL"), 4000).unref();
+    }, timeoutMs);
     child.on("close", (code) => {
       clearTimeout(t);
+      children?.delete(child);
       resolve({ ok: !timedOut && code === 0, code: code ?? 1, timedOut, out });
     });
     child.on("error", (err) => {
       clearTimeout(t);
+      children?.delete(child);
       resolve({ ok: false, code: 1, timedOut: false, out: out + "\n" + err.message });
     });
   });
@@ -62,7 +74,7 @@ function cardTimeoutMs(card, baseMs) {
 // Cada intérprete recibe 100 puertos propios desde aquí (PLANNER_PORT_START para cambiarlo).
 const PORT_START = Number(process.env.PLANNER_PORT_START) || 21000;
 
-function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handoff = null, portBase = 0, ws = null }) {
+function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handoff = null, portBase = 0, ws = null, limitMs = 0 }) {
   const cliPath = path.join(PROJECT_ROOT, "plan", "cli.js");
   const chain = card.chain || [card];
   const tramo = chain.length > 1;
@@ -74,6 +86,10 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
     `Nivel: ${card.tier || "medio"}${card.effort ? ` · Razonamiento: ${card.effort}` : ""} · Prioridad: ${card.priority || "media"}`,
     card.scope?.length ? `Scope exclusivo (Single Owner, no modifiques archivos fuera de estas rutas): ${card.scope.join(", ")}` : "Scope: exclusivo (sin solape paralelo).",
   ];
+  if (limitMs > 0) {
+    const hhmm = (ms) => new Date(ms).toTimeString().slice(0, 5);
+    lines.push(`Tiempo: ${Math.round(limitMs / 60000)} min, hasta las ${hhmm(Date.now() + limitMs)} (mira la hora con date). Si a las ${hhmm(Date.now() + limitMs * 0.8)} te queda trabajo, ciérralo con un relevo (ver Reglas).`);
+  }
   if (handoff) {
     lines.push(
       handoff.reason === "timeout" ? "\n## Relevo por tiempo límite" : "\n## Relevo por cuota (handoff en caliente)",
@@ -89,7 +105,8 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
   } else if (ws?.reused) {
     lines.push(
       "\n## Intento anterior",
-      "Tu rama ya trae commits de un intento anterior de esta tarjeta (quedó sin integrar: lee en las notas el motivo, p. ej. un «Error en verificación»). Revisa `git log` y `git diff` contra la rama base, conserva lo hecho, corrige lo que falló y completa los pasos pendientes del checklist: no la rehagas desde cero.",
+      "Tu rama ya trae commits de un intento anterior de esta tarjeta (quedó en pausa o sin integrar: lee el motivo en las notas y en el tablero, p. ej. un «Error en verificación» o lo que faltaba y ya se resolvió). Revisa `git log` y `git diff` contra la rama base, conserva lo hecho, corrige lo que falló y completa los pasos pendientes del checklist: no la rehagas desde cero.",
+      ws.stale ? "Tu rama no se pudo poner al día con la rama base porque hay conflictos: mira en la base (`git show <rama base>:<ruta>`) lo que se haya integrado desde entonces." : "Tu rama ya está al día con la rama base.",
     );
   }
   for (const c of chain) {
@@ -117,6 +134,8 @@ function buildWorkerPrompt({ card, plan, repoRoot, boardEntries, testCmd, handof
     `- Si un paso no puedes hacerlo (por ejemplo, una revisión visual sin navegador), no lo marques: deja node "${cliPath}" nota ${idRef} "Paso <n> pendiente: <motivo>" y sigue con el resto.`,
     `- Para publicar contratos o hallazgos: node "${cliPath}" post contract "…" --tarjeta ${idRef}`,
     `- Si algo bloquea la tarea o falta una decisión del usuario, NO improvises: ejecuta node "${cliPath}" hold ${tramo ? "<id de la tarjeta bloqueada>" : card.id} "Falta: <contrato, función o archivo exacto> · Dónde: <ruta> · Para: <qué necesitas hacer con ello>" y detente.${tramo ? " Lo que ya terminaste de las tarjetas anteriores se integra igual." : ""} Sé concreto: el compositor junta las pausas con la misma causa y las resuelve de una vez.`,
+    ...(card.scope?.length ? [`- Si necesitas cambiar un archivo concreto fuera de tu scope, pídelo ANTES de tocarlo: node "${cliPath}" ampliar ${idRef} <ruta> --por "motivo". Si responde ✓, es tuyo y sigues; si lo rechaza, no lo toques: usa hold.`] : []),
+    ...(limitMs > 0 ? [`- Si no vas a terminar a tiempo, no esperes al corte: deja el código coherente, marca los pasos hechos, ejecuta node "${cliPath}" nota ${idRef} "Relevo: <qué falta y por dónde seguir>" y termina. Otro intérprete sigue desde tu worktree.`] : []),
     "- Antes de pausar, comprueba que lo que falta no está ya en el tablero como contrato o hallazgo de otra tarjeta.",
     portBase ? `- Otros intérpretes trabajan a la vez en esta máquina. Si levantas servicios para probar (servidor, base de datos, front…), usa SOLO puertos de tu rango ${portBase}–${portBase + 99} (variable de entorno PLANNER_PORT_BASE=${portBase}), nunca los puertos por defecto del proyecto; si el proyecto no deja elegir puerto, pásale el tuyo por variable de entorno o argumento. Apágalos al terminar.` : "",
     testCmd ? `- Antes de terminar, verifica tu trabajo ejecutando: ${testCmd}` : "- Verifica tu cambio antes de terminar.",
@@ -306,7 +325,7 @@ async function prepareWorktree(repoRoot, cardId, { reuse = false } = {}) {
   }
   const res = await addWorktree(repoRoot, wtPath, branch);
   if (!res.ok) throw new Error(`No se pudo crear worktree ${branch}: ${res.out}`);
-  return { wtPath, branch, reused: res.resumed };
+  return { wtPath, branch, reused: res.resumed, stale: Boolean(res.stale) };
 }
 
 // Crea el worktree de una tarjeta. Si su rama ya trae commits propios (un intento anterior que falló al
@@ -317,7 +336,13 @@ async function addWorktree(repoRoot, wtPath, branch) {
   const ahead = await execGit(["rev-list", "--count", `HEAD..${branch}`], repoRoot);
   if (ahead.ok && +ahead.stdout > 0) {
     const res = await execGit(["worktree", "add", wtPath, branch], repoRoot);
-    if (res.ok) return { ...res, resumed: true };
+    if (res.ok) {
+      // Al día con la base: lo que la tarjeta esperaba (un contrato, otro archivo) suele estar ya integrado allí.
+      const head = await execGit(["rev-parse", "HEAD"], repoRoot);
+      const rb = await execGit(["rebase", head.stdout], wtPath);
+      if (!rb.ok) await execGit(["rebase", "--abort"], wtPath);
+      return { ...res, resumed: true, stale: !rb.ok };
+    }
   }
   await execGit(["branch", "-D", branch], repoRoot);
   return { ...(await execGit(["worktree", "add", "-b", branch, wtPath, "HEAD"], repoRoot)), resumed: false };
@@ -414,7 +439,7 @@ async function prepareWorkspace(project, card, { reuse = false } = {}) {
   if (project.single) {
     const wt = await prepareWorktree(project.single.root, card.id, { reuse });
     await provisionDeps(project.single.root, wt.wtPath);
-    return { cwd: wt.wtPath, reused: wt.reused, inPlace: false, repos: [{ ...project.single, rel: "", wtPath: wt.wtPath, branch }] };
+    return { cwd: wt.wtPath, reused: wt.reused, stale: Boolean(wt.stale), inPlace: false, repos: [{ ...project.single, rel: "", wtPath: wt.wtPath, branch }] };
   }
   const repos = await cardRepos(card);
   if (!repos) return { cwd: PROJECT_ROOT, reused: false, inPlace: true, repos: [] };
@@ -431,7 +456,7 @@ async function prepareWorkspace(project, card, { reuse = false } = {}) {
   for (const r of list) await cleanupWorktree(r.root, r.wtPath, branch, false);
   try { fs.rmSync(base, { recursive: true, force: true }); } catch {}
   const made = [];
-  let resumed = false;
+  let resumed = false, stale = false;
   for (const r of list) {
     fs.mkdirSync(path.dirname(r.wtPath), { recursive: true });
     const res = await addWorktree(r.root, r.wtPath, branch);
@@ -440,16 +465,36 @@ async function prepareWorkspace(project, card, { reuse = false } = {}) {
       throw new Error(`No se pudo crear el worktree de ${r.rel} (${branch}): ${res.out}`);
     }
     if (res.resumed) resumed = true;
+    if (res.stale) stale = true;
     made.push(r);
   }
   for (const r of list) await provisionDeps(r.root, r.wtPath);
-  return { cwd: base, reused: resumed, inPlace: false, repos: list };
+  return { cwd: base, reused: resumed, stale, inPlace: false, repos: list };
 }
 
 async function cleanupWorkspace(ws, deleteBranch) {
   if (!ws || ws.inPlace) return;
   for (const r of ws.repos) await cleanupWorktree(r.root, r.wtPath, r.branch, deleteBranch);
   if (ws.cwd !== ws.repos[0]?.wtPath) { try { fs.rmSync(ws.cwd, { recursive: true, force: true }); } catch {} }
+}
+
+// Huella de lo que cambió en los worktrees: sirve para saber si un intérprete avanza aunque su CLI no
+// escriba nada hasta terminar (claude -p) ni haya marcado pasos.
+async function worktreeSig(ws) {
+  const parts = [];
+  for (const r of ws.repos) {
+    const head = await execGit(["rev-parse", "HEAD"], r.wtPath);
+    const st = await execGit(["status", "--porcelain", "-uall", "--", ".", ":!plan/data"], r.wtPath);
+    if (!st.ok) return null;
+    const files = st.stdout.split("\n").filter(Boolean).slice(0, 500).map((l) => {
+      const file = l.trim().replace(/^\S+\s+/, "").replace(/^.* -> /, "").replace(/^"|"$/g, "");
+      let m = 0;
+      try { m = fs.statSync(path.join(r.wtPath, file)).mtimeMs; } catch {}
+      return l + m;
+    });
+    parts.push(head.stdout, ...files);
+  }
+  return parts.join("\n");
 }
 
 const repoLabel = (r) => (r.rel ? `${r.rel}@${r.baseBranch}` : r.baseBranch);
@@ -687,6 +732,46 @@ async function runSwarm(opts = {}) {
     }, onErr);
   }
 
+  // Prueba de --test con los puertos del intérprete. Varias corren a la vez en worktrees distintos; con
+  // alone espera a que acaben las demás y no deja empezar otra, para repetir una que pudo chocar.
+  const runningTests = new Set();
+  let testGate = Promise.resolve();
+  async function runTest({ card, ws }, { alone = false } = {}) {
+    const start = () => {
+      const w = workers.get(card.id);
+      const run = { overlapped: runningTests.size > 0 };
+      for (const o of runningTests) o.overlapped = true;
+      runningTests.add(run);
+      const env = w ? { PLANNER_PORT_BASE: String(w.portBase), PLANNER_SLOT: String(w.slot) } : {};
+      run.done = execShell(testCmd, ws.cwd, { env, children: activeChildren }).then((res) => {
+        runningTests.delete(run);
+        return { ...res, overlapped: run.overlapped };
+      });
+      return run.done;
+    };
+    if (alone) {
+      const res = testGate.then(async () => { await Promise.all([...runningTests].map((x) => x.done)); return start(); });
+      testGate = res.catch(() => {});
+      return res;
+    }
+    for (let gate = null; gate !== testGate;) { gate = testGate; await gate; }
+    return start();
+  }
+  // Un fallo con otras pruebas en marcha puede ser un choque (misma base de datos, mismo puerto): se repite a solas.
+  async function runTestSafe(job, op) {
+    const { card, runner } = job;
+    const once = async (opts, name) => {
+      const t0 = Date.now();
+      const res = await runTest(job, opts);
+      logDebug({ src: "swarm", op: name, hiveId, card: card.id, runner: runner.spec, ok: res.ok, ms: Date.now() - t0, ...(res.ok ? {} : { error: res.out.slice(-200) }) });
+      return res;
+    };
+    const first = await once({}, op);
+    if (first.ok || !first.overlapped || first.timedOut || stopping) return first;
+    log(`· [${card.id}] la prueba falló con otras en marcha; se repite a solas`);
+    return once({ alone: true }, `${op}_alone`);
+  }
+
   function integrationCtx({ card, runner, ws, cards = null }) {
     // Las tarjetas que entran en esta integración: la sola, o las del tramo hechas en el mismo worktree.
     const done = cards || card.chain || [card];
@@ -709,13 +794,15 @@ async function runSwarm(opts = {}) {
       stats.failed++;
       await cleanupWorkspace(ws, false);
     };
-    return { done, doneIds, where, branchName, fail };
+    // Detenida por el usuario a media prueba: ni falla ni se integra; la rama queda para la próxima ejecución.
+    const halted = async () => { backToReady(); await cleanupWorkspace(ws, false); };
+    return { done, doneIds, where, branchName, fail, halted };
   }
 
   // Commit de la rama y prueba previa, fuera de la cola. Devuelve false si la tarjeta no debe integrarse.
   async function verifyWorktree(job) {
     const { card, runner, ws } = job;
-    const { done, doneIds, branchName, fail } = integrationCtx(job);
+    const { done, doneIds, branchName, fail, halted } = integrationCtx(job);
     const w = workers.get(card.id);
     if (w) { w.stage = testCmd ? "verificando" : "integrando"; syncState(true); }
 
@@ -734,9 +821,8 @@ async function runSwarm(opts = {}) {
 
     // Verificación opcional antes de rebase
     if (testCmd) {
-      const t0 = Date.now();
-      const t1 = await execShell(testCmd, ws.cwd);
-      logDebug({ src: "swarm", op: "test_pre", hiveId, card: card.id, runner: runner.spec, ok: t1.ok, ms: Date.now() - t0, ...(t1.ok ? {} : { error: t1.out.slice(-200) }) });
+      const t1 = await runTestSafe(job, "test_pre");
+      if (!t1.ok && stopping) { await halted(); return false; }
       if (!t1.ok) {
         await fail("error", `Falló verificación (${testCmd})${ws.inPlace ? "" : `; rama ${branchName} conservada`}`, `Error en verificación (${runner.spec}): ${t1.out.slice(-400)}`);
         return false;
@@ -747,7 +833,7 @@ async function runSwarm(opts = {}) {
 
   async function integrateWorktree(job) {
     const { card, runner, ws } = job;
-    const { done, doneIds, where, branchName, fail } = integrationCtx(job);
+    const { done, doneIds, where, branchName, fail, halted } = integrationCtx(job);
     const mergeStart = Date.now();
     const w = workers.get(card.id);
     if (w) { w.stage = "integrando"; syncState(true); }
@@ -800,9 +886,8 @@ async function runSwarm(opts = {}) {
     // Re-test tras rebase si aplica
     if (testCmd && ws.repos.length && !baseMoved) logDebug({ src: "swarm", op: "test_post_skip", hiveId, card: card.id, runner: runner.spec, ok: true, ms: 0 });
     if (testCmd && ws.repos.length && baseMoved) {
-      const t0 = Date.now();
-      const t2 = await execShell(testCmd, ws.cwd);
-      logDebug({ src: "swarm", op: "test_post", hiveId, card: card.id, runner: runner.spec, ok: t2.ok, ms: Date.now() - t0, ...(t2.ok ? {} : { error: t2.out.slice(-200) }) });
+      const t2 = await runTestSafe(job, "test_post");
+      if (!t2.ok && stopping) return halted();
       if (!t2.ok) return fail("hold", `Tests fallaron tras rebase en ${branchName}. Rama conservada.`);
     }
 
@@ -874,6 +959,14 @@ async function runSwarm(opts = {}) {
     }
   });
 
+  // Hora de corte, para que la CLI avise al intérprete cuando le queda poco.
+  const setLimit = (ids, at) => updatePlan((S) => {
+    for (const id of ids) {
+      const c = S.cards.find((x) => x.id === id);
+      if (c?.lease) c.lease.limitAt = new Date(at).toISOString();
+    }
+  });
+
   async function runCardWorker(card, runner) {
     const chain = card.chain || [card];
     const ids = chain.map((c) => c.id);
@@ -931,21 +1024,29 @@ async function runSwarm(opts = {}) {
         handoff,
         portBase,
         ws,
+        limitMs: cardTimeout,
       });
       const logFile = path.join(LOGS_DIR, hiveId, `${card.id}.log`);
       const via = runner.preferred ? ", elegido por el compositor" : runner.sameModel ? ", mismo modelo por otra cuenta" : "";
       if (chain.length > 1) appendBoard({ kind: "info", card: card.id, runner: runner.spec, hiveId, msg: `Tramo ${ids.join(" → ")}: cada una solo espera a la anterior, así que las hace un solo intérprete seguidas y se integran juntas` });
       log(`→ [${ids.join("→")}] ${handoff ? "relevo" : chain.length > 1 ? "tramo lanzado" : "lanzada"} en ${runner.spec}${card.effort ? ` (raz. ${card.effort})` : ""} (${ws.inPlace ? "en la carpeta del proyecto, sin repo que aislar" : `worktree ${branch}${ws.repos[0]?.rel ? " en " + ws.repos.map((r) => r.rel).join(", ") : ""}`}${ws.reused ? ", avance conservado" : ""}${via})`);
-      // Prórroga única: si al llegar al límite el intérprete sigue avanzando (salida reciente, pasos
-      // marcados o notas nuevas en los últimos 5 min), recibe la mitad del tiempo más en vez de cortarlo.
+      // Prórroga única: si al llegar al límite el intérprete sigue avanzando (salida, pasos marcados, notas o
+      // archivos cambiados en los últimos 5 min), recibe la mitad del tiempo más en vez de cortarlo.
       const progressSig = () => {
         const cards = readPlan().plan.cards;
         return ids.map((id) => { const c = cards.find((x) => x.id === id); return c ? `${(c.checklist || []).filter((x) => x.done).length}:${(c.notes || "").length}` : ""; }).join("|");
       };
       let lastSig = progressSig(), lastSigAt = 0, extended = false; // solo cuentan cambios reales
-      const sigTimer = setInterval(() => {
+      let lastTree = await worktreeSig(ws), treeBusy = false;
+      const sigTimer = setInterval(async () => {
         try { const sig = progressSig(); if (sig !== lastSig) { lastSig = sig; lastSigAt = Date.now(); } } catch {}
-      }, 60_000);
+        if (treeBusy) return;
+        treeBusy = true;
+        try { const t = await worktreeSig(ws); if (t !== null && t !== lastTree) { lastTree = t; lastSigAt = Date.now(); } } catch {}
+        treeBusy = false;
+      }, Math.min(60_000, Math.round(cardTimeout / 6)));
+      const notesLen = new Map(plan.cards.filter((c) => ids.includes(c.id)).map((c) => [c.id, (c.notes || "").length]));
+      setLimit(ids, Date.now() + cardTimeout);
       const extend = ({ idleMs }) => {
         if (extended || stopping) return 0;
         try { const sig = progressSig(); if (sig !== lastSig) { lastSig = sig; lastSigAt = Date.now(); } } catch {}
@@ -959,6 +1060,7 @@ async function runSwarm(opts = {}) {
             if (c?.lease) c.lease.ttlMs = (c.lease.ttlMs || cardTimeout) + extra;
           }
         });
+        setLimit(ids, Date.now() + extra);
         appendBoard({ kind: "info", card: card.id, runner: runner.spec, hiveId, msg: `Llegó al tiempo límite (${Math.round(cardTimeout / 60000)} min) pero sigue avanzando: +${Math.round(extra / 60000)} min, una sola vez` });
         log(`⏱ [${card.id}] sigue avanzando al llegar al límite; +${Math.round(extra / 60000)} min`);
         return extra;
@@ -999,15 +1101,36 @@ async function runSwarm(opts = {}) {
         return;
       }
 
+      // Guarda en un commit el avance del worktree para que otro agente lo continúe. Devuelve si había algo.
+      const commitProgress = async (why) => {
+        // En la carpeta del proyecto el avance ya queda en los archivos: no hay rama que guardar.
+        let hadChanges = ws.inPlace;
+        for (const r of ws.repos) {
+          await execGit(["add", "-A", "--", ".", ":!plan/data"], r.wtPath);
+          const diff = await execGit(["diff", "--cached", "--quiet"], r.wtPath);
+          if (!diff.ok) {
+            const wip = await execGit(["commit", "--no-verify", "-m", `wip(${card.id}): avance parcial ${why} (${runner.spec})`], r.wtPath);
+            if (!wip.ok) throw new Error(`no se pudo guardar el avance${r.rel ? ` en ${r.rel}` : ""}: ${wip.out}`);
+            hadChanges = true;
+          } else {
+            const ahead = await execGit(["rev-list", "--count", `${r.baseBranch}..${r.branch}`], r.root);
+            if (+ahead.stdout > 0) hadChanges = true;
+          }
+        }
+        return hadChanges;
+      };
+
       // ¿El trabajador levantó un HOLD o movió la tarjeta a Por definir?
       const holdsNow = activeHolds(null, { hiveId });
       const latestCards = readPlan().plan.cards;
       const stopAt = ids.findIndex((id) => holdsNow.some((h) => h.card === id) || latestCards.find((x) => x.id === id)?.col === "definir");
       if (stopAt === 0) {
-        releaseCards(ids, { onlyRunning: true });
-        await cleanupWorkspace(ws, true);
+        // Lo avanzado queda en su rama: al quitar la pausa se sigue desde ahí, también en otra ejecución.
+        const kept = await commitProgress("antes de la pausa");
+        await cleanupWorkspace(ws, !kept);
         handoffByCard.delete(card.id);
-        log(`⏸ [${card.id}] pausada por HOLD/Por definir`);
+        releaseCards(ids, { onlyRunning: true });
+        log(`⏸ [${card.id}] pausada por HOLD/Por definir${kept && !ws.inPlace ? `; avance conservado en ${branch}` : ""}`);
         return;
       }
       // En un tramo, si se pausa una tarjeta posterior, lo terminado antes se integra y el resto vuelve a Listo.
@@ -1021,21 +1144,8 @@ async function runSwarm(opts = {}) {
 
       // ¿Se quedó sin tokens / cuota a mitad de la tarea?
       // Conserva el avance parcial del worktree y cede la tarjeta a otro CLI del MISMO tier.
-      // Guarda en un commit el avance del worktree para que otro agente lo continúe.
       const saveProgress = async (reason) => {
-        // En la carpeta del proyecto el avance ya queda en los archivos: no hay rama que guardar.
-        let hadChanges = ws.inPlace;
-        for (const r of ws.repos) {
-          await execGit(["add", "-A", "--", ".", ":!plan/data"], r.wtPath);
-          const diff = await execGit(["diff", "--cached", "--quiet"], r.wtPath);
-          if (!diff.ok) {
-            const wip = await execGit(["commit", "-m", `wip(${card.id}): avance parcial antes de relevo (${runner.spec})`], r.wtPath);
-            if (wip.ok) hadChanges = true;
-          } else {
-            const ahead = await execGit(["rev-list", "--count", `${r.baseBranch}..${r.branch}`], r.root);
-            if (+ahead.stdout > 0) hadChanges = true;
-          }
-        }
+        const hadChanges = await commitProgress("antes de relevo");
         if (!hadChanges) await cleanupWorkspace(ws, true);
         handoffByCard.set(card.id, { prevRunner: runner.spec, hadChanges, reason });
         return hadChanges;
@@ -1060,6 +1170,22 @@ async function runSwarm(opts = {}) {
         stats.retried++;
         stats.handoffs++;
         log(`↻ [${card.id}] ${runner.spec} sin cuota (${cd.minutes}m); cediendo al siguiente CLI del tier ${card.tier || "medio"}${hadChanges ? " (avance conservado)" : ""}`);
+        return;
+      }
+
+      // Relevo pedido por el propio intérprete antes del corte: se sigue igual que si hubiera llegado al límite.
+      const askedRelay = res.ok && latestCards.some((c) => ids.includes(c.id)
+        && (!c.checklist?.length || c.checklist.some((x) => !x.done))
+        && /^Relevo:/m.test((c.notes || "").slice(notesLen.get(c.id) || 0).trimStart()));
+      if (askedRelay) {
+        const hadChanges = await saveProgress("timeout");
+        const alt = tried.size < 3 && runners.pickRunner(card.tier || "medio", { exclude: [...tried], minQuotaPct, allowFallbackTier: true, hiveId, prefer: card.models || [], long: isLongCard(card) });
+        // Sin más modelos que probar, su avance queda en la rama y el compositor decide.
+        if (!alt) { failedCards.add(card.id); stats.failed++; if (hadChanges) await cleanupWorkspace(ws, false); }
+        else { stats.retried++; stats.handoffs++; }
+        releaseCards(ids);
+        appendBoard({ kind: alt ? "info" : "error", card: card.id, runner: runner.spec, hiveId, msg: alt ? "Cerró antes del límite y dejó un relevo en las notas; sigue otro modelo con su avance" : `Dejó un relevo en las notas y no quedan modelos que probar.${ws.inPlace ? "" : ` El avance queda en la rama ${branch}.`} Divide la tarjeta o súbele el límite (node plan/cli.js set ${card.id} minutos <N>).` });
+        log(`${alt ? "↻" : "✗"} [${card.id}] ${runner.spec} pidió relevo; ${alt ? "sigue otro modelo" : "no quedan modelos que probar"}`);
         return;
       }
 
@@ -1127,7 +1253,12 @@ async function runSwarm(opts = {}) {
       const { plan } = readPlan();
       const holds = activeHolds(null, { hiveId });
       // Lo que corre ocupa el scope de todo su tramo, no solo el de la tarjeta que lo encabeza.
-      const inFlightCards = [...workers.values()].map((w) => ({ id: w.cardId, scope: w.scope || [] }));
+      // Se suma lo que haya pedido después con «ampliar». Sin scope es exclusiva y sigue siéndolo.
+      const inFlightCards = [...workers.values()].map((w) => {
+        const ids = w.chain || [w.cardId];
+        const scope = w.scope?.length ? [...new Set([...w.scope, ...plan.cards.filter((c) => ids.includes(c.id)).flatMap((c) => c.scope || [])])] : [];
+        return { id: w.cardId, scope };
+      });
       const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards, holds, allowUnscoped, failedCards });
 
       let launched = 0;

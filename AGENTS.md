@@ -1,7 +1,7 @@
 # planner_scale — taller
 
 Aquí se desarrolla el planificador. El producto es **solo la carpeta `plan/`**: es lo que `install.sh` copia a
-cada proyecto. Todo lo demás (skills, este archivo, `ejemplos/`) es del taller y nunca entra en `plan/`.
+cada proyecto. Todo lo demás (skills, este archivo, `ejemplos/`, `pruebas/`) es del taller y nunca entra en `plan/`.
 
 ## Reglas
 - `plan/` debe seguir funcionando sola: sin dependencias, sin build, sin rutas fuera de ella.
@@ -28,4 +28,6 @@ revisar con `web-design-guidelines` y `antislop-human`.
 ## Probar
 - Página: `node plan/server.js` → http://localhost:5171
 - Plan: `node plan/cli.js validar`
+- Orquestación: `node --test pruebas/*.test.js` (CLI de mentira, sin gastar cuota; ~90 s). Córrelas antes de subir
+  cambios en `swarm.js`, `runners.js`, `store.js` o `cli.js`, y añade una prueba por cada fallo que arregles.
 - Instalador desde este repo, sin GitHub: `PLANNER_SRC=$PWD sh install.sh` dentro de una carpeta vacía de prueba.

@@ -13,6 +13,7 @@
 //        [--tier alto|medio|bajo] [--effort bajo|medio|alto|max] [--minutos N] [--modelos cli:modelo,…] [--deps c1,c2] [--scope src/a/**,src/b/**] [--nota "…"] [--flujo fl1] [--plan pagos]
 //   node plan/cli.js decidir "decisión" [--por "motivo"] [--area id] [--ref enlace|ruta] [--tarjeta c7]
 //   node plan/cli.js adjuntar <id> "ruta" ["ruta"…]   adjunta capturas o PDF a una tarjeta
+//   node plan/cli.js ampliar <id> <ruta> […] --por "motivo"   un intérprete pide un archivo fuera de su scope
 //   node plan/cli.js limpiar             borra los adjuntos que ya no usa ninguna tarjeta
 //   node plan/cli.js validar             comprueba el plan (referencias, columnas, dependencias, ciclos…)
 //   node plan/cli.js set <id> <campo> "valor"   cambia un campo (title, area, phase, priority, tier, effort, modelos, depends, scope…)
@@ -37,7 +38,7 @@ const { FILES, FILE_TYPES, MAX_FILE, fileName } = require("./files");
 const {
   TIERS, EFFORTS, normEffort, BOARD_KINDS,
   withLock, getLastLockWaitMs, readPlan, writePlanAtomic,
-  appendBoard, readBoard, activeHolds, hasCycle,
+  appendBoard, readBoard, activeHolds, hasCycle, scopesOverlap, WORKTREES_DIR,
   logDebug, readDebug, clearDebug, summarizeDebug,
 } = require("./store");
 const runners = require("./runners");
@@ -67,6 +68,59 @@ function recordCli(ok, error = "", extra = {}) {
     ...(error ? { error } : {}),
     ...(process.env.PLANNER_AGENT ? { meta: { agent: process.env.PLANNER_AGENT } } : {}),
   });
+}
+
+// A un intérprete en marcha se le recuerda el tiempo cuando le queda menos de una quinta parte.
+function warnTime(S) {
+  const c = process.env.PLANNER_CARD && S.cards.find((x) => x.id === process.env.PLANNER_CARD);
+  if (!c?.lease?.limitAt) return;
+  const left = Date.parse(c.lease.limitAt) - Date.now();
+  const total = Date.parse(c.lease.limitAt) - Date.parse(c.lease.startedAt);
+  if (!(total > 0) || left > total * 0.2) return;
+  console.error(`⏳ Te quedan ${Math.max(0, Math.round(left / 60000))} min antes del corte. Marca lo hecho y, si no terminas, deja: nota ${c.id} "Relevo: <qué falta y por dónde seguir>" y termina.`);
+}
+
+// Un intérprete pide un archivo concreto fuera de su scope sin parar la tarjeta. Solo se concede si ninguna
+// otra tarjeta en curso lo tiene; lo dudoso (carpetas, comodines, .env, el propio plan) sigue yendo a hold.
+const MAX_EXTRA_SCOPE = 5;
+const ROOT = path.resolve(__dirname, "..");
+const repoOf = (rel) => {
+  let d = path.join(ROOT, rel);
+  while (d.startsWith(ROOT)) { if (fs.existsSync(path.join(d, ".git"))) return d; d = path.dirname(d); }
+  return "";
+};
+function widenScope(S, c, raw, por) {
+  if (c.col !== "curso" || !c.lease) die(`${c.id} no está en ejecución: cambia su scope con set ${c.id} scope "…"`);
+  const lead = c.lease.tramo || c.id;
+  if (process.env.PLANNER_CARD && process.env.PLANNER_CARD !== lead) die(`${c.id} no es tu tarjeta`);
+  if (!(c.scope || []).length) die(`${c.id} no tiene scope: ya puede tocar cualquier archivo`);
+  if (!por) die('falta el motivo: ampliar <id> <ruta> --por "motivo"');
+  const mine = S.cards.filter((x) => x.col === "curso" && x.lease && (x.lease.tramo || x.id) === lead);
+  const wt = path.join(WORKTREES_DIR, lead);
+  const paths = raw.map((p) => {
+    let rel = p;
+    if (path.isAbsolute(p)) rel = path.relative(p.startsWith(wt + path.sep) ? wt : ROOT, p);
+    if (rel.includes("*") || /[\\/]$/.test(p)) die(`"${p}": pide archivos concretos, no carpetas ni comodines`);
+    rel = path.normalize(rel).split(path.sep).join("/");
+    if (!rel || rel === "." || rel.startsWith("..") || path.isAbsolute(rel)) die(`"${p}" está fuera del proyecto`);
+    const parts = rel.split("/");
+    if (parts[0] === "plan" || parts.some((x) => x === ".git" || x === "node_modules" || x === "vendor" || /^\.env/.test(x))) die(`"${p}" no se puede pedir así: usa hold`);
+    for (const base of [ROOT, wt]) if (fs.existsSync(path.join(base, rel)) && fs.statSync(path.join(base, rel)).isDirectory()) die(`"${p}" es una carpeta: pide archivos concretos`);
+    return rel;
+  }).filter((p) => !mine.some((x) => scopesOverlap([p], x.scope || [])));
+  if (!paths.length) { console.log(`✓ ${c.id}: ya estaba en tu scope`); return false; }
+  const used = mine.reduce((n, x) => n + (x.lease.extra || 0), 0);
+  if (used + paths.length > MAX_EXTRA_SCOPE) die(`ya pediste ${used} archivo${used === 1 ? "" : "s"} de más (máximo ${MAX_EXTRA_SCOPE}): el scope está mal planteado, usa hold`);
+  const repos = new Set(mine.flatMap((x) => x.scope || []).map(repoOf));
+  for (const p of paths) {
+    if (!repos.has(repoOf(p))) die(`"${p}" está en un repo que no tienes en tu worktree: usa hold`);
+    const other = S.cards.find((x) => x.col === "curso" && !mine.includes(x) && scopesOverlap([p], x.scope || []));
+    if (other) die(`"${p}" lo tiene en curso ${other.id} (${other.title}): no lo toques; si es imprescindible, usa hold`);
+  }
+  c.scope.push(...paths);
+  c.lease.extra = (c.lease.extra || 0) + paths.length;
+  c.notes = (c.notes ? c.notes + "\n" : "") + `Scope ampliado: ${paths.join(", ")} (${por})`;
+  return paths;
 }
 
 const filesOf = (c) => c.files || [];
@@ -716,6 +770,18 @@ function writeAndWarn(S) {
         writeAndWarn(S); console.log(`✓ ${x.id}.${k} = ${x[k]}`);
         break;
       }
+      case "ampliar": {
+        const por = flag("por") || "";
+        const [kind, c] = item(S, args[0] || die('falta id: ampliar <id> <ruta> […] --por "motivo"')); if (kind !== "card") die("solo tarjetas");
+        if (args.length < 2) die("falta la ruta del archivo");
+        const got = widenScope(S, c, args.slice(1), por);
+        if (got) {
+          writeAndWarn(S);
+          appendBoard({ kind: "info", card: c.id, runner: process.env.PLANNER_AGENT || "", msg: `Scope ampliado: ${got.join(", ")} (${por})` });
+          console.log(`✓ ${c.id}: ${got.join(", ")} ya es de tu scope`);
+        }
+        break;
+      }
       case "limpiar": {
         const o = orphans(S); o.forEach((f) => fs.rmSync(path.join(FILES, f)));
         console.log(o.length ? `✓ borrados ${o.length} archivos sin tarjeta` : "✓ no hay archivos sin tarjeta");
@@ -728,8 +794,9 @@ function writeAndWarn(S) {
         console.error("✗ Problemas:\n  - " + p.join("\n  - ")); process.exit(1);
       }
       default:
-        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, limpiar, set, validar, scan, rank, runners, tier, classify, quota, cooldown, ready, board, historial, post, hold, unhold, orquestacion, relevo, swarm, debug`);
+        die(`comando "${cmd}" desconocido. Usa: resumen, ver, mover, check, paso, nota, nueva, plan, decidir, adjuntar, ampliar, limpiar, set, validar, scan, rank, runners, tier, classify, quota, cooldown, ready, board, historial, post, hold, unhold, orquestacion, relevo, swarm, debug`);
     }
+    warnTime(S);
   });
   recordCli(true, "", createdCardId ? { card: createdCardId } : {});
 })().catch((e) => {
