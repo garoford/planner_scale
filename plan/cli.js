@@ -181,7 +181,9 @@ async function handleSwarmCommands() {
     const [name, spec] = args;
     const role = "brain";
     const port = Number(process.env.PORT) || 5171;
-    const maxParallel = maxArg != null && !Number.isNaN(Number(maxArg)) ? Math.max(1, Math.min(12, Math.round(Number(maxArg)))) : 3;
+    // Sin --max, el paralelo útil según las dependencias del plan (3 si no hay tarjetas listas todavía).
+    const useful = maxArg == null ? require("./swarm").usefulParallel(readPlan().plan, { planFilter: planId }).proposed : 0;
+    const maxParallel = maxArg != null && !Number.isNaN(Number(maxArg)) ? Math.max(1, Math.min(12, Math.round(Number(maxArg)))) : useful || 3;
     const config = { plan: planId, maxParallel, testCmd };
     const initialMessage = resumen || (maxArg != null || planId || testCmd
       ? `Grupo listo para orquestar con **${maxParallel} agente${maxParallel === 1 ? "" : "s"} en paralelo**${planId ? ` (plan \`${planId}\`)` : ""}${testCmd ? ` y prueba \`${testCmd}\`` : ""}.\n\n¿Confirmas que inicie la ejecución?`

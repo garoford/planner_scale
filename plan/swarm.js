@@ -238,6 +238,43 @@ function tramoFrom(plan, lead, { planFilter, heldCards, failedCards, doneIds, ma
   };
 }
 
+// Paralelo útil: cuántas tarjetas pendientes pueden ir a la vez según sus dependencias (el máximo de
+// tarjetas en un mismo escalón del grafo, contando un tramo como una), con tope en lo que dan los CLIs
+// del grupo (PLANNER_MAX_PER_CLI cada uno) y en 6. Más intérpretes que eso solo esperan.
+function usefulParallel(plan, { planFilter = "", hiveId = "" } = {}) {
+  const doneCol = (plan.columns[plan.columns.length - 1] || {}).id || "hecho";
+  const pending = plan.cards.filter((c) => c.col !== doneCol && ["listo", "curso"].includes(c.col) && (!planFilter || c.plan === planFilter));
+  if (!pending.length) return { width: 0, cap: 0, proposed: 0 };
+  const byId = new Map(pending.map((c) => [c.id, c]));
+  const dependents = new Map();
+  for (const c of pending) for (const d of c.depends || []) if (byId.has(d)) dependents.set(d, [...(dependents.get(d) || []), c.id]);
+  // Escalón = largo del camino de dependencias pendientes que lleva a la tarjeta.
+  const level = new Map();
+  const lv = (id, seen = new Set()) => {
+    if (level.has(id)) return level.get(id);
+    if (seen.has(id)) return 0;
+    seen.add(id);
+    const deps = (byId.get(id).depends || []).filter((d) => byId.has(d));
+    const v = deps.length ? 1 + Math.max(...deps.map((d) => lv(d, seen))) : 0;
+    level.set(id, v);
+    return v;
+  };
+  // Una tarjeta que es la única sucesora de su única dependencia pendiente va en el tramo de esta: no suma.
+  const counted = pending.filter((c) => {
+    const deps = (c.depends || []).filter((d) => byId.has(d));
+    return !(deps.length === 1 && (dependents.get(deps[0]) || []).length === 1);
+  });
+  const perLevel = new Map();
+  for (const c of counted) { const l = lv(c.id); perLevel.set(l, (perLevel.get(l) || 0) + 1); }
+  const width = Math.max(1, ...perLevel.values());
+  const r = runners.readRunners();
+  const tiers = runners.getTiersForGroup(r, hiveId);
+  const clis = new Set(["alto", "medio", "bajo"].flatMap((t) => (tiers[t] || []).map((spec) => String(spec).split(":")[0])));
+  const perCli = Number(process.env.PLANNER_MAX_PER_CLI) || 3;
+  const cap = Math.min(6, Math.max(1, clis.size * perCli));
+  return { width, cap, proposed: Math.min(width, cap) };
+}
+
 function releaseExpiredLeases(ttlMs, hiveId = "") {
   updatePlan((S) => {
     const now = Date.now();
@@ -417,7 +454,7 @@ async function cleanupWorkspace(ws, deleteBranch) {
 
 const repoLabel = (r) => (r.rel ? `${r.rel}@${r.baseBranch}` : r.baseBranch);
 
-function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, timeoutMs, activeChildren, hiveId = "", cardId = "", slot = 0, portBase = 0 }) {
+function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, timeoutMs, activeChildren, hiveId = "", cardId = "", slot = 0, portBase = 0, extend = null }) {
   return new Promise((resolve) => {
     fs.mkdirSync(path.dirname(logFile), { recursive: true });
     const { bin, args } = runners.buildCommand(cliObj, model, prompt, { effort });
@@ -439,7 +476,9 @@ function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, 
     });
     activeChildren.add(child);
     let tail = "";
+    let lastOutAt = 0; // sin salida todavía: arrancar no cuenta como avance
     const onData = (chunk) => {
+      lastOutAt = Date.now();
       const s = String(chunk);
       logStream.write(s);
       tail = (tail + s).slice(-12000);
@@ -448,11 +487,15 @@ function spawnRunnerProcess({ cliObj, model, effort = "", prompt, cwd, logFile, 
     child.stderr.on("data", onData);
 
     let timedOut = false;
-    const timer = setTimeout(() => {
+    // Al llegar al límite, extend() puede dar más tiempo a quien sigue avanzando (devuelve ms; 0 = cortar).
+    const onTimeout = () => {
+      const extra = extend ? extend({ idleMs: Date.now() - lastOutAt }) : 0;
+      if (extra > 0 && !done) { timer = setTimeout(onTimeout, extra); return; }
       timedOut = true;
       killTree(child, "SIGTERM");
       setTimeout(() => killTree(child, "SIGKILL"), 4000);
-    }, timeoutMs);
+    };
+    let timer = setTimeout(onTimeout, timeoutMs);
 
     let done = false;
     const finish = (code, errMsg = "") => {
@@ -532,6 +575,8 @@ async function runSwarm(opts = {}) {
     const holds = activeHolds(null, { hiveId });
     const ready = findReadyCards(plan, { planFilter, cardFilter, inFlightCards: [], holds, allowUnscoped });
     log(`# Dry-run orquestación${hiveId ? " (" + hiveId + ")" : ""} · rama base: ${baseLabel} · paralelo máx: ${maxParallel} · cuota mín: ${minQuotaPct ?? rData.minQuotaPct}%`);
+    const up = usefulParallel(plan, { planFilter, hiveId });
+    if (up.width) log(`Paralelo útil según dependencias: ${up.proposed}${up.width > up.cap ? ` (podrían ir ${up.width}, pero los CLIs del grupo dan para ${up.cap})` : ""}${up.proposed !== maxParallel ? ` · configurado: ${maxParallel}` : ""}`);
     if (holds.length) log(`Holds activos: ${holds.map((h) => `[${h.card || "GLOBAL"}] ${h.msg}`).join(" · ")}`);
     if (!ready.length) {
       log("Ninguna tarjeta lista y desbloqueada para lanzar ahora.");
@@ -628,21 +673,24 @@ async function runSwarm(opts = {}) {
 
   appendBoard({ kind: "info", agent: "swarm", hiveId, msg: `Orquestación iniciada (máx ${maxParallel} en paralelo, rama ${baseLabel}${planFilter ? ", plan " + planFilter : ""})` });
 
-  // Cola Single-Writer para integrar ramas a la rama base una por una
+  // Cola Single-Writer para integrar ramas a la rama base una por una. El commit y la primera prueba van
+  // antes, en el worktree de cada intérprete y en paralelo: en la cola solo queda lo que toca la rama base.
   function enqueueMerge(job) {
-    mergeChain = mergeChain.then(() => integrateWorktree(job)).catch((err) => {
-      appendBoard({ kind: "error", card: job.card.id, runner: job.runner.spec, hiveId, msg: `Error en integrador: ${err.message}` });
-    });
-    return mergeChain;
+    const onErr = (err) => appendBoard({ kind: "error", card: job.card.id, runner: job.runner.spec, hiveId, msg: `Error en integrador: ${err.message}` });
+    return verifyWorktree(job).then((ok) => {
+      if (!ok) return;
+      // En la cola ya no usa ningún modelo: libera su puesto de intérprete (su scope sigue reservado).
+      const w = workers.get(job.card.id);
+      if (w) { w.merging = true; w.stage = "en cola para integrar"; syncState(true); wakeLoop(); }
+      mergeChain = mergeChain.then(() => integrateWorktree(job)).catch(onErr);
+      return mergeChain;
+    }, onErr);
   }
 
-  async function integrateWorktree({ card, runner, ws, cards = null }) {
+  function integrationCtx({ card, runner, ws, cards = null }) {
     // Las tarjetas que entran en esta integración: la sola, o las del tramo hechas en el mismo worktree.
     const done = cards || card.chain || [card];
     const doneIds = done.map((c) => c.id);
-    const mergeStart = Date.now();
-    const w = workers.get(card.id);
-    if (w) { w.stage = "integrando"; syncState(true); }
     const where = ws.inPlace ? "la carpeta del proyecto" : ws.repos.map(repoLabel).join(", ");
     const branchName = `plan/${card.id}`;
 
@@ -661,6 +709,15 @@ async function runSwarm(opts = {}) {
       stats.failed++;
       await cleanupWorkspace(ws, false);
     };
+    return { done, doneIds, where, branchName, fail };
+  }
+
+  // Commit de la rama y prueba previa, fuera de la cola. Devuelve false si la tarjeta no debe integrarse.
+  async function verifyWorktree(job) {
+    const { card, runner, ws } = job;
+    const { done, doneIds, branchName, fail } = integrationCtx(job);
+    const w = workers.get(card.id);
+    if (w) { w.stage = testCmd ? "verificando" : "integrando"; syncState(true); }
 
     // Nunca incluir plan/data en el commit de la rama del trabajador
     for (const r of ws.repos) {
@@ -681,12 +738,27 @@ async function runSwarm(opts = {}) {
       const t1 = await execShell(testCmd, ws.cwd);
       logDebug({ src: "swarm", op: "test_pre", hiveId, card: card.id, runner: runner.spec, ok: t1.ok, ms: Date.now() - t0, ...(t1.ok ? {} : { error: t1.out.slice(-200) }) });
       if (!t1.ok) {
-        return fail("error", `Falló verificación (${testCmd})${ws.inPlace ? "" : `; rama ${branchName} conservada`}`, `Error en verificación (${runner.spec}): ${t1.out.slice(-400)}`);
+        await fail("error", `Falló verificación (${testCmd})${ws.inPlace ? "" : `; rama ${branchName} conservada`}`, `Error en verificación (${runner.spec}): ${t1.out.slice(-400)}`);
+        return false;
       }
     }
+    return true;
+  }
+
+  async function integrateWorktree(job) {
+    const { card, runner, ws } = job;
+    const { done, doneIds, where, branchName, fail } = integrationCtx(job);
+    const mergeStart = Date.now();
+    const w = workers.get(card.id);
+    if (w) { w.stage = "integrando"; syncState(true); }
+    // Si la rama base no se movió desde que salió la tarjeta, el rebase no cambia nada y lo probado
+    // antes es exactamente lo que se integra: la segunda prueba sobra.
+    let baseMoved = false;
 
     // Rebase de cada repo sobre su rama base actual
     for (const r of ws.repos) {
+      const anc = await execGit(["merge-base", "--is-ancestor", r.baseBranch, "HEAD"], r.wtPath);
+      if (!anc.ok) baseMoved = true;
       const rb0 = Date.now();
       let rb = await execGit(["rebase", r.baseBranch], r.wtPath);
       logDebug({ src: "swarm", op: "rebase", hiveId, card: card.id, runner: runner.spec, ok: rb.ok, ms: Date.now() - rb0, ...(rb.ok ? {} : { error: "conflicto" }), ...(r.rel ? { meta: { repo: r.rel } } : {}) });
@@ -726,7 +798,8 @@ async function runSwarm(opts = {}) {
     }
 
     // Re-test tras rebase si aplica
-    if (testCmd && ws.repos.length) {
+    if (testCmd && ws.repos.length && !baseMoved) logDebug({ src: "swarm", op: "test_post_skip", hiveId, card: card.id, runner: runner.spec, ok: true, ms: 0 });
+    if (testCmd && ws.repos.length && baseMoved) {
       const t0 = Date.now();
       const t2 = await execShell(testCmd, ws.cwd);
       logDebug({ src: "swarm", op: "test_post", hiveId, card: card.id, runner: runner.spec, ok: t2.ok, ms: Date.now() - t0, ...(t2.ok ? {} : { error: t2.out.slice(-200) }) });
@@ -863,6 +936,33 @@ async function runSwarm(opts = {}) {
       const via = runner.preferred ? ", elegido por el compositor" : runner.sameModel ? ", mismo modelo por otra cuenta" : "";
       if (chain.length > 1) appendBoard({ kind: "info", card: card.id, runner: runner.spec, hiveId, msg: `Tramo ${ids.join(" → ")}: cada una solo espera a la anterior, así que las hace un solo intérprete seguidas y se integran juntas` });
       log(`→ [${ids.join("→")}] ${handoff ? "relevo" : chain.length > 1 ? "tramo lanzado" : "lanzada"} en ${runner.spec}${card.effort ? ` (raz. ${card.effort})` : ""} (${ws.inPlace ? "en la carpeta del proyecto, sin repo que aislar" : `worktree ${branch}${ws.repos[0]?.rel ? " en " + ws.repos.map((r) => r.rel).join(", ") : ""}`}${ws.reused ? ", avance conservado" : ""}${via})`);
+      // Prórroga única: si al llegar al límite el intérprete sigue avanzando (salida reciente, pasos
+      // marcados o notas nuevas en los últimos 5 min), recibe la mitad del tiempo más en vez de cortarlo.
+      const progressSig = () => {
+        const cards = readPlan().plan.cards;
+        return ids.map((id) => { const c = cards.find((x) => x.id === id); return c ? `${(c.checklist || []).filter((x) => x.done).length}:${(c.notes || "").length}` : ""; }).join("|");
+      };
+      let lastSig = progressSig(), lastSigAt = 0, extended = false; // solo cuentan cambios reales
+      const sigTimer = setInterval(() => {
+        try { const sig = progressSig(); if (sig !== lastSig) { lastSig = sig; lastSigAt = Date.now(); } } catch {}
+      }, 60_000);
+      const extend = ({ idleMs }) => {
+        if (extended || stopping) return 0;
+        try { const sig = progressSig(); if (sig !== lastSig) { lastSig = sig; lastSigAt = Date.now(); } } catch {}
+        const recent = 5 * 60 * 1000;
+        if (idleMs > recent && Date.now() - lastSigAt > recent) return 0;
+        extended = true;
+        const extra = Math.round(cardTimeout / 2);
+        updatePlan((S) => {
+          for (const id of ids) {
+            const c = S.cards.find((x) => x.id === id);
+            if (c?.lease) c.lease.ttlMs = (c.lease.ttlMs || cardTimeout) + extra;
+          }
+        });
+        appendBoard({ kind: "info", card: card.id, runner: runner.spec, hiveId, msg: `Llegó al tiempo límite (${Math.round(cardTimeout / 60000)} min) pero sigue avanzando: +${Math.round(extra / 60000)} min, una sola vez` });
+        log(`⏱ [${card.id}] sigue avanzando al llegar al límite; +${Math.round(extra / 60000)} min`);
+        return extra;
+      };
       const res = await spawnRunnerProcess({
         cliObj: runner.cliObj,
         model: runner.model,
@@ -876,7 +976,8 @@ async function runSwarm(opts = {}) {
         cardId: card.id,
         slot,
         portBase,
-      });
+        extend,
+      }).finally(() => clearInterval(sigTimer));
 
       const isQuota = !res.ok && runners.isQuotaError(res.tail, res.code);
       logDebug({
@@ -964,7 +1065,7 @@ async function runSwarm(opts = {}) {
 
       // Tiempo límite: conserva lo hecho y lo pasa a otro modelo (prefiere otro CLI) en vez de empezar de cero.
       if (!res.ok && res.timedOut) {
-        const mins = Math.round(cardTimeout / 60000);
+        const mins = Math.round(res.durationMs / 60000);
         const hadChanges = await saveProgress("timeout");
         const alt = tried.size < 3 && runners.pickRunner(card.tier || "medio", { exclude: [...tried], excludeClis: [runner.cli], minQuotaPct, allowFallbackTier: true, hiveId, prefer: card.models || [], long: isLongCard(card), sameModelAs: runner.spec });
         releaseCards(ids);
@@ -1017,6 +1118,7 @@ async function runSwarm(opts = {}) {
   }
 
   // 5. Bucle principal de olas
+  let wakeLoop = () => {}; // despierta el bucle cuando se libera un puesto sin que termine ninguna tarjeta
   const runningPromises = new Set();
   const noRunnerPosted = new Set(); // tarjetas ya avisadas en el muro por falta de runner
   try {
@@ -1030,9 +1132,11 @@ async function runSwarm(opts = {}) {
 
       let launched = 0;
       const inFlight = {};
-      for (const w of workers.values()) inFlight[w.runner] = (inFlight[w.runner] || 0) + 1;
+      // Las que esperan en la cola de integración no cuentan: no ocupan ningún CLI.
+      const running = () => [...workers.values()].filter((w) => !w.merging);
+      for (const w of running()) inFlight[w.runner] = (inFlight[w.runner] || 0) + 1;
       for (const c of ready) {
-        if (workers.size >= maxParallel) break;
+        if (running().length >= maxParallel) break;
         const tier = c.tier || "medio";
         const exclude = [...(triedByCard.get(c.id) || [])];
         const excludeClis = [...(exhaustedClisByCard.get(c.id) || [])];
@@ -1057,7 +1161,7 @@ async function runSwarm(opts = {}) {
         // Despierta también cada 15 s: el compositor puede liberar pausas o dejar tarjetas listas
         // mientras otros intérpretes siguen trabajando.
         let tick;
-        await Promise.race([...runningPromises, new Promise((r) => { tick = setTimeout(r, 15000); })]);
+        await Promise.race([...runningPromises, new Promise((r) => { tick = setTimeout(r, 15000); wakeLoop = r; })]);
         clearTimeout(tick);
       }
     }
@@ -1109,4 +1213,4 @@ if (require.main === module) {
   runCli().catch((e) => { console.error("✗ " + e.message); process.exit(1); });
 }
 
-module.exports = { runSwarm, runCli, findReadyCards, buildWorkerPrompt, provisionDeps };
+module.exports = { runSwarm, runCli, findReadyCards, buildWorkerPrompt, provisionDeps, usefulParallel };

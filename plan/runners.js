@@ -629,7 +629,10 @@ async function probeClaudeQuota(bin = "claude") {
 
 // Cada cuánto se vuelve a preguntar a cada CLI. Las consultas gratuitas van cada minuto;
 // la de Claude gasta una llamada mínima, así que espera más (y se ahorra si un trabajador ya la trajo).
-const QUOTA_MAX_AGE_MS = { claude: 5 * 60 * 1000, default: 60 * 1000 };
+// La de grok es mensual y su consulta tarda (y a veces cuelga): cada 5 min basta.
+// Si la consulta de un CLI falla seguido, la siguiente espera el doble cada vez (como mucho 10 min).
+const QUOTA_MAX_AGE_MS = { claude: 5 * 60 * 1000, grok: 5 * 60 * 1000, default: 60 * 1000 };
+const quotaBackoff = (c) => 2 ** Math.min(3, c.quotaFails || 0);
 
 async function fetchCliQuota(c) {
   if (c.id === "agy") {
@@ -700,7 +703,8 @@ async function refreshQuotas({ force = false, maxAgeMs = null, only = null } = {
     if (c.auth === false) return false;
     if (force) return true;
     if (only) return only(c);
-    const age = maxAgeMs ?? QUOTA_MAX_AGE_MS[c.id] ?? QUOTA_MAX_AGE_MS.default;
+    const base = maxAgeMs ?? QUOTA_MAX_AGE_MS[c.id] ?? QUOTA_MAX_AGE_MS.default;
+    const age = Math.min(base * quotaBackoff(c), Math.max(base, 10 * 60 * 1000));
     return !c.quotaAt || Date.now() - Date.parse(c.quotaAt) >= age;
   });
   const results = await Promise.all(due.map(async (c) => {
@@ -716,6 +720,7 @@ async function refreshQuotas({ force = false, maxAgeMs = null, only = null } = {
     const c = fresh.clis.find((x) => x.id === id);
     if (!c || !r) continue;
     if (r.quota.length) c.quota = [...r.quota, ...learnedWindows(c, r.quota)];
+    if (r.ok) delete c.quotaFails; else c.quotaFails = (c.quotaFails || 0) + 1;
     c.quotaAt = now;
   }
   fresh.quotaCheckedAt = now;
